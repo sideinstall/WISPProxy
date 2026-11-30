@@ -1,0 +1,51 @@
+# Allow rules for Sideinstall Web.
+#
+# Built into the relay only with the cargo feature `template-sideinstall`
+# (on by default). The iOS App Store build uses --no-default-features, so that
+# app carries nothing specific to this project.
+#
+# Use it from a config file:
+#
+#   templates = ["sideinstall"]
+#
+#   [access]
+#   allowed_origins = ["https://<the site>"]
+#
+# Rules only add up. To narrow them (for example to one iPhone's address),
+# don't reference the template: copy these rules into your own file instead.
+
+description = "Sideinstall Web: iPhone pairing and tunnel ports on the tailnet, Apple sign-in and developer hosts, Apple's ADI library download, and SideStore's official anisette servers"
+
+# The iPhone's remote pairing listener and the tunnel listener it opens.
+# iOS hands these out upward from 49152. 62078 is lockdownd, which this
+# project never uses, so it stays closed.
+[[allow.tailnet]]
+cidr = "100.64.0.0/10"
+ports = ["49152-62077", "62079-65535"]
+
+[[allow.tailnet]]
+cidr = "fd7a:115c:a1e0::/48"
+ports = ["49152-62077", "62079-65535"]
+
+# Apple ID sign-in, two-factor, ADI provisioning, and the developer API.
+# Checked 2026-11-29 against isideload 0.5.2 and the GrandSlam URL bag:
+# every URL the bag hands out for these steps is on gsa.apple.com.
+[[allow.internet]]
+hosts = ["gsa.apple.com", "developerservices2.apple.com"]
+ports = ["443"]
+
+# Computing anisette in the browser: the two ADI libraries are read straight
+# out of Apple's own copy of the Apple Music APK.
+[[allow.internet]]
+hosts = ["apps.mzstatic.com"]
+ports = ["443"]
+
+# SideStore's official anisette v3 servers that run a Mac's or Windows' ADI
+# (https://servers.sidestore.io/servers.json, checked 2026-11-30):
+# new.ani.sidestore.io (Mac) and win.ani.sidestore.io (Windows, answering 502
+# that day). The others SideStore lists run Apple's Android library, which no
+# longer gets the Xcode token, so they are left out. If you use a different
+# server, add a rule for it in your own config file.
+[[allow.internet]]
+hosts = ["new.ani.sidestore.io", "win.ani.sidestore.io"]
+ports = ["443"]

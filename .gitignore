@@ -1,0 +1,5 @@
+# Built binaries
+/wispproxy
+/cmd/wispproxy/wispproxy
+# Local state (tsnet keys, ACME certificates) if pointed here
+/state/

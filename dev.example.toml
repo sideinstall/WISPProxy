@@ -1,0 +1,44 @@
+# wispproxy config for local development of a web app (for example
+# Sideinstall Web's Vite dev server on port 5173).
+#
+#   wispproxy --config dev.example.toml --listen 0.0.0.0:8790
+#
+# The page then uses ws://localhost:8790/wisp/ (or ws://<this host's LAN IP>:8790/wisp/
+# from another device). `wispproxy --dev` builds a similar config by itself
+# from this host's own addresses; this file is for when you want to choose.
+#
+# The format is the same as rust/relay-config (the Rust relay): unknown keys
+# and malformed values stop the proxy instead of being ignored.
+
+# Built-in rules: the iPhone's pairing and tunnel ports on Tailscale
+# addresses (100.64.0.0/10, fd7a:115c:a1e0::/48), Apple's sign-in and
+# developer hosts, and SideStore's anisette servers. `wispproxy --show-template
+# sideinstall` prints them.
+templates = ["sideinstall"]
+
+[access]
+# Pages allowed to open the WebSocket, compared with the Origin header.
+allowed_origins = [
+  "http://localhost:5173",
+  "http://127.0.0.1:5173",
+  # The dev server opened from another device on the LAN (e.g. Safari on the
+  # iPhone at http://192.168.1.10:5173): put this host's LAN address here.
+  # "http://192.168.1.10:5173",
+]
+
+[limits]
+max_streams = 256                 # open streams per WebSocket
+max_new_streams_per_second = 500  # per WebSocket; more are refused as throttled
+connect_timeout_ms = 2000         # then the stream fails with "timeout"
+
+# An iPhone (or a pairing helper) on your LAN. Without --tailnet, address
+# rules apply to destinations this host reaches directly. Replace the
+# placeholder with your LAN's subnet.
+[[allow.tailnet]]
+cidr = "192.168.1.0/24"
+ports = ["49152-65535"]
+
+# Another anisette server, for example:
+# [[allow.internet]]
+# hosts = ["anisette.example.net"]
+# ports = ["443"]

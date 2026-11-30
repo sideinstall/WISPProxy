@@ -1,0 +1,35 @@
+# wispproxy config for a deployed proxy (home server, VPS or tailnet node).
+# Copy to /etc/wispproxy/wispproxy.toml and adjust. Check it with:
+#
+#   wispproxy --config /etc/wispproxy/wispproxy.toml --check
+#
+# Nothing is allowed unless a rule below allows it. Unknown keys and
+# malformed values stop the proxy instead of being ignored.
+
+# Built-in rules for Sideinstall Web: the iPhone's pairing and tunnel ports on
+# Tailscale addresses, Apple's sign-in and developer hosts, Apple's ADI
+# library download, and SideStore's anisette servers. See them with
+# `wispproxy --show-template sideinstall`. Rules only add up; to narrow them,
+# drop this line and copy the rules you want below.
+templates = ["sideinstall"]
+
+[access]
+# The pages that may use this proxy (scheme://host[:port], compared with the
+# WebSocket's Origin header). Browsers can't fake it; other programs can, so
+# the allow rules below are what really limits use of the proxy.
+allowed_origins = ["https://sideinstall.github.io"]
+
+[limits]
+max_streams = 256                 # open streams per WebSocket (0: no limit)
+max_new_streams_per_second = 500  # per WebSocket (0: no limit)
+connect_timeout_ms = 2000
+
+# An iPhone on this host's LAN (when the proxy isn't a tailnet node itself):
+# [[allow.tailnet]]
+# cidr = "192.168.1.0/24"
+# ports = ["49152-65535"]
+
+# Another anisette server:
+# [[allow.internet]]
+# hosts = ["anisette.example.net"]
+# ports = ["443"]

@@ -1,0 +1,51 @@
+# systemd unit for wispproxy. Install:
+#
+#   sudo install -m 755 wispproxy /usr/local/bin/
+#   sudo install -D -m 644 wispproxy.example.toml /etc/wispproxy/wispproxy.toml
+#   sudo cp deploy/wispproxy.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now wispproxy
+#   journalctl -u wispproxy -f
+#
+# Pick one ExecStart (or combine the listener flags).
+
+[Unit]
+Description=wispproxy (Wisp proxy for web pages)
+Documentation=https://github.com/sideinstall/WISPProxy
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# VPS with a domain name pointing at it (Let's Encrypt, port 443):
+ExecStart=/usr/local/bin/wispproxy --config /etc/wispproxy/wispproxy.toml --acme wisp.example.com --acme-cache /var/lib/wispproxy/acme
+# Behind Caddy, nginx or a Cloudflare Tunnel that terminates TLS:
+#ExecStart=/usr/local/bin/wispproxy --config /etc/wispproxy/wispproxy.toml --listen 127.0.0.1:8790 --trust-proxy
+# As its own tailnet node (first start: TS_AUTHKEY in /etc/wispproxy/env, or
+# open the login URL from the journal):
+#ExecStart=/usr/local/bin/wispproxy --config /etc/wispproxy/wispproxy.toml --tailnet --hostname wisp --state-dir /var/lib/wispproxy/tsnet
+
+# Optional: TS_AUTHKEY=tskey-auth-..., TS_NO_LOGS_NO_SUPPORT=true
+EnvironmentFile=-/etc/wispproxy/env
+
+DynamicUser=yes
+StateDirectory=wispproxy
+StateDirectoryMode=0700
+# Port 443 without root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

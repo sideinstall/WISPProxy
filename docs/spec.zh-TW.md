@@ -1,0 +1,210 @@
+> 這是 WISPProxy 原本的設計文件（從 sideinstall/SideInstall 的 `docs/wisp-relay.md` 搬來）。實際的用法、指令和設定以 [README](../README.md) 為準；Go 版就是這份文件第 9 節說的 tsnet 原型。
+
+# Wisp relay 規格
+
+## 1. 目的
+
+一支可攜的中繼程式，自己就是一個 tailnet 節點，替 Safari 裡的網頁做 L4 中繼：
+- 讓網頁不必在瀏覽器裡跑 WireGuard，也不必走 DERP。
+- 替網頁代轉設定檔允許的網際網路目的地。本專案用它連 Apple API，取代公開的 Wisp 中繼。
+- 不需要 Network Extension，所以 iPhone 的 VPN 名額留給 Tailscale App。
+
+**relay 是通用工具，不含本專案專用的邏輯。** 能連哪些目的地全部由設定檔決定；配對埠探測、RPPairing、Apple 主機都不寫死在程式裡。iOS 上架的 App 名稱、說明和功能也不提自簽。這條原則是為了 iOS 上架而定的，但核心用 Rust 寫，其他平台也能沿用。本專案的規則只放在一份內建範本裡，用編譯選項決定帶不帶，iOS 上架版不帶（第 6 節）。
+
+只要一個環境同時滿足下面四件事，relay 就能在那裡跑：能 dial TCP、能 dial UDP、圖靈完全、能跟 Safari 同時執行。例如 VPS、Raspberry Pi、Mac、我們自己的 iOS App、iSH，以及以後可能出現的地方。
+
+## 2. 封包怎麼走
+
+```
+Safari ──wss──▶ 100.y:443（relay）
+  │ iPhone 核心把封包送進 utun
+  ▼
+Tailscale App（NE）──WireGuard/UDP──▶ relay
+                                        │ 自己的 TCP 堆疊接下 Safari 的連線
+                                        │ TLS → WebSocket → Wisp
+                                        │ Wisp CONNECT 100.x:port
+                                        │ 自己產生 SYN（src 100.y，dst 100.x）
+Tailscale App（NE）◀──WireGuard/UDP─────┘
+  │ 解密後寫進 utun
+  ▼
+iPhone 核心 → remotepairingd
+```
+
+- iPhone 的核心只看裡層封包的來源位址和它從哪個介面進來。來源是 100.y，不是自己的位址，所以當成外部連線。relay 跑在哪台機器上都一樣，包括同一支 iPhone。
+- 對照：iPhone 上的程式直接連自己的位址會被擋。SideInstaller 筆記記錄，連 `127.0.0.1:62078` 是 EPERM，連 LocalDevVPN 的自身位址 `10.7.1.1:49152` 會先接受再重置。所以 relay 一定要是獨立節點，不能只是普通的 Wisp 伺服器。
+- **relay 不需要 listen socket。** Safari 的連線包在 WireGuard 裡從 UDP 送進來，由 relay 自己的 TCP 堆疊當伺服器端接下。
+
+## 3. 環境需求
+
+| 需求 | 用途 |
+|---|---|
+| dial TCP | 控制伺服器（TS2021）、DERP、Let's Encrypt、Apple 主機 |
+| dial UDP | WireGuard 和 disco，對象是 iPhone 的 Tailscale App。只有一個對象，connected socket 就夠 |
+| 圖靈完全 | — |
+| 能跟 Safari 同時執行 | 見第 8 節 |
+| 能保存檔案 | machine key、node key、disco key、憑證。每次重跑都重新申請憑證，會撞到 Let's Encrypt 的限制：同一組網域名稱每週最多 5 張 |
+| 安全的亂數 | 產生金鑰和 nonce |
+| 單調時鐘和計時器 | TCP 重送、WireGuard 每 2 分鐘換金鑰、保持連線的封包 |
+| 能同時等多個 socket | poll、多執行緒或 recv 逾時，三者擇一。rootshell 的 WASM ABI 只有 `set_recv_timeout`，只能短逾時輪流讀 |
+
+## 4. 元件
+
+| 元件 | 說明 | 參考實作 |
+|---|---|---|
+| 控制協定 | TS2021：Noise IK 包在 HTTP upgrade 裡；用 auth key 註冊；長輪詢接收 netmap | tailscale-rs 的 `ts_control`、`ts_control_noise` |
+| DERP 客戶端 | 備援路線，也用來傳 disco 的 call-me-maybe | `ts_derp` |
+| disco | ping、pong、call-me-maybe。沒有 disco，iPhone 的 Tailscale App 不會改走直連，所有流量都會一直走 DERP | `ts_disco_protocol`（官方自己標示不完整） |
+| WireGuard | Noise IKpsk2，ChaCha20-Poly1305 | tailscale-rs 的 `ts_noise`，或 boringtun |
+| TCP/IPv4 | 自己寫的輕量堆疊。同時當伺服器端（接 Safari）和客戶端（連 iPhone） | smoltcp（tailscale-rs 用的就是它） |
+| 連線表 | 用四元組（來源與目的的 IP 和埠）查連線。relay 是 TCP 的端點，不是 NAT，不用改位址或重算 checksum | — |
+| HTTPS 憑證 | ACME DNS-01，透過控制伺服器的 set-dns 介面設 `_acme-challenge` TXT 記錄 | tailscale-rs 還沒有。GeiserX 的 fork 有 `cert.rs`，但它的加密是手寫的、沒經過稽核 |
+| TLS 伺服器 | TLS 1.3 | rustls |
+| WebSocket 和 Wisp V2 伺服器 | V2 的握手階段可以做密碼或金鑰驗證 | tungstenite、wisp-protocol 規格 |
+| 目的地白名單 | 由設定檔決定（第 6 節） | `rust/relay-config` |
+| 通用探測 API（選用） | 第 5 節。預設不做，量過確定需要再做 | — |
+
+**寫成 sans-IO 的核心。** 核心只吃「收到的位元組」和「時間到了」兩種事件，吐出「要送出的封包」和「要設的計時器」。每種環境只寫一層薄的轉接。
+
+tailscale-rs 的現況（0.7.1，2026-11-06）：已實作 tailnet 上的 TCP 和 UDP socket、DERP、「多數情況」能直連；還沒有 HTTPS 憑證、MagicDNS、自架 DERP；官方支援的平台不含 iOS；文件自稱不穩定、不安全。適合拆元件、當協定參考，不適合直接依賴。
+
+## 5. 給網頁的介面
+
+- **Wisp**：`wss://<relay名>.<tailnet>.ts.net/wisp/`，使用 Wisp V2，在握手時驗證金鑰。
+  - TCP stream 的目的地必須在設定檔的白名單裡。
+  - UDP stream 預設關閉，設定檔可以打開。
+  - 連線失敗時要回報正確的 CLOSE 原因碼：被拒是 `0x44`，逾時是 `0x43`，被白名單擋是 `0x48`，被限速是 `0x49`。網頁的探測就靠這些原因碼分辨結果。
+- **HTTP API**：同一個主機名稱，請求要帶金鑰。relay 送出的 CORS 標頭只允許設定檔裡的 origin。
+  - `GET /api/status`：relay 版本、自己的 tailnet IP。
+  - `GET /api/peers`：netmap 裡的節點，包括名稱、IP、作業系統、上線狀態、目前是直連還是走 DERP。iOS 裝置由網頁自己篩。
+  - `GET /api/speedtest`：量上傳速度和延遲。
+  - `POST /api/probe`：選用，預設不做，見下方。
+- **設定連結**：`https://<網站>/#gw=<wss 網址>&key=<金鑰>`，同時印成 QR code。網站網址由使用者填在 relay 的設定裡，relay 不內建任何網站。
+
+### 通用探測 API（選用）
+
+只有量過、確定網頁經 Wisp 探測太慢時才做。規則全部由呼叫端提供，relay 不知道自己在找什麼：
+
+```json
+{
+  "host": "100.101.102.103",
+  "ports": ["49152-65535"],
+  "exclude": [62078],
+  "concurrency": 32,
+  "connect_timeout_ms": 2000,
+  "send": "<base64：連上後送出的位元組>",
+  "expect_prefix": "<base64：回應開頭要符合的位元組>",
+  "read_timeout_ms": 3000,
+  "stop_after_matches": 1,
+  "stop_after_consecutive_timeouts": 64
+}
+```
+
+- 回應逐筆串流回傳，例如 `{"port": 55021, "state": "open", "matched": true}`。`state` 可能是 `open`、`refused`、`timeout` 或 `blocked`。
+- 目的地一樣要通過白名單。每次能探測的埠數、同時連線數、每秒新連線數都有上限，上限寫在設定檔裡。
+- 本專案呼叫時，`send` 填 RPPairing 的第一則 handshake，`expect_prefix` 填 RPPairing 封包開頭的魔術字。這則訊息不含機密。
+
+## 6. 安全與設定檔
+
+- 檢查 WebSocket 的 `Origin` 必須在設定檔的清單裡。WebSocket 沒有 CORS 保護，不檢查的話，任何網站都能拿 relay 當跳板。
+- 用 Wisp V2 驗證金鑰。金鑰由 relay 產生，只在設定連結裡出現一次。
+- **白名單分兩種，都寫在設定檔裡：**
+  - **tailnet 目的地用 IP 白名單**：CIDR 加埠範圍。連線由 relay 自己的 TCP 堆疊送進 tailnet。
+  - **網際網路目的地用網域白名單**：完整網域、後綴或萬用字元，加埠範圍。連線由執行環境原生的 TCP 送出。網域解析出來如果是私有位址或 loopback，一律擋掉，防止 DNS rebinding；不在白名單裡的直接 IP 也一律擋掉。
+- 預設設定什麼都不放行。
+- 匯入別人給的設定時（例如經連結匯入），要先把新增的放行規則列給使用者看，經確認才生效。不然網頁可以藉著匯入設定擴大自己的權限。
+- relay 看到的全是加密資料：本專案的配對驗證是加密的，tunnel 是 TLS-PSK，Apple 流量在網頁裡做 TLS。
+
+設定檔範例（給本專案用）：
+
+```toml
+# 內建範本：放行 iPhone 的配對和 tunnel 埠，加上簽署要用的 Apple 主機和 anisette。
+templates = ["sideinstall"]
+
+[access]
+allowed_origins = ["https://<本專案網站>"]
+
+[limits]
+max_streams = 256
+max_new_streams_per_second = 500
+connect_timeout_ms = 2000
+
+# 自己加的規則，例如改用別台 anisette 伺服器：
+[[allow.internet]]
+hosts = ["anisette.example.net"]
+ports = ["443"]
+```
+
+- 規則格式：
+  - `[[allow.tailnet]]`：`cidr`（單一位址或 CIDR，IPv4、IPv6 都可以）加 `ports`。
+  - `[[allow.internet]]`：`hosts` 加 `ports`。host 可以是完整網域；`*.example.com`（底下任何一層，不含 example.com 本身）；或最左邊那段裡有一個 `*`，例如 `p*-buy.itunes.apple.com`，`*` 不會跨過點。不接受 IP，也不接受 `*.com` 這種直接放在頂級網域下的萬用字元。
+  - `ports`：`"443"` 或 `"49152-65535"`。
+  - 寫錯的鍵、格式不對的值，都會讓 relay 拒絕啟動，不會默默略過。
+- 實作在 `rust/relay-config`（Rust）：解析、檢查、展開範本，以及判斷能不能連（`origin_allowed`、`tailnet_allowed`、`internet_allowed`、`is_public_address`）。Go 原型照同一份格式。
+
+### 內建範本
+
+- 範本是只有 `description` 和 `[[allow.*]]` 規則的 TOML 檔，放在 `templates/`。範本不能設定 `allowed_origins` 或上限，所以引用範本不會讓別的網站連進來。
+- 每份範本由一個編譯選項決定要不要內建。`sideinstall` 範本的 cargo feature 是 `template-sideinstall`，**預設開啟**。
+- **iOS 上架版用 `--no-default-features` 編，不含任何範本**，App 裡就沒有本專案專用的東西（第 1 節）。設定檔引用了沒內建的範本時，relay 會直接報錯（「template `sideinstall` isn't built into this relay」），不會默默變成什麼都不放行。在 iOS 上要用，就把規則直接寫進設定檔。
+- 範本的規則只能疊加。要縮小範圍（例如只放行自己 iPhone 的位址），就不要引用範本，把範本的規則複製到自己的設定檔再改。
+- `sideinstall` 範本（`templates/sideinstall.toml`）放行四類：tailnet 裡的 iPhone、Apple 的登入和開發者主機、Apple 函式庫的下載、SideStore 官方的 anisette。
+  - tailnet：`100.64.0.0/10` 和 `fd7a:115c:a1e0::/48` 的 49152–65535 埠，但不含 62078（lockdownd，本專案用不到）。
+  - 網際網路，只開 443 埠：
+    - `gsa.apple.com`、`developerservices2.apple.com`：登入、雙重認證、ADI provisioning、開發者 API。2026-11-29 對照過 isideload 0.5.2 的原始碼和 GrandSlam 的 URL bag，這些步驟用到的網址都在這兩台。SideImpactor 另外放行的 `*.itunes.apple.com` 本專案用不到，所以不放。
+    - `apps.mzstatic.com`：在網頁裡算 anisette 時，下載 Apple 的函式庫。
+    - SideStore 官方、跑 Mac 或 Windows 版的 anisette v3 伺服器：`new.ani.sidestore.io`（Mac 版，也是網頁的預設值）和 `win.ani.sidestore.io`（Windows 版，2026-11-30 回 502）。[servers.sidestore.io](https://servers.sidestore.io/servers.json) 裡其他 SideStore 的伺服器（`ani.sidestore.io`、`.app`、`.zip`、`ani.846969.xyz`）跑 Android 版，Apple 現在不給它們的 anisette 開發者權限，所以不放（[code-architecture.md](code-architecture.md) 第 8 節）。改用別台的話，在自己的設定檔加一條。
+  - M6（來源和更新）要從 GitHub Releases 下載 IPA 時，再決定要不要加進範本。
+
+## 7. 憑證
+
+1. 名稱是 `<relay名>.<tailnet>.ts.net`，透過 Tailscale 的 MagicDNS 解析到 relay 的 100.y。只有開著 Tailscale 的裝置解析得到。
+2. tailnet 要先開啟 MagicDNS 和 HTTPS Certificates。
+3. 申請流程：ACME 帳號金鑰和憑證私鑰都在 relay 本機產生；呼叫控制伺服器的 set-dns 設 TXT 記錄；完成 DNS-01 驗證。
+4. 憑證效期 90 天，到期前自動續。憑證和金鑰都要存檔。
+5. 機器名稱會公開在 Certificate Transparency 記錄上，所以 relay 名稱不要取成認得出是誰的名字。
+6. Headscale：它的功能表列出支援 Serve，但沒寫 HTTPS 憑證，也沒有 ts.net 網域。退路是 Let's Encrypt 的 IP 憑證（derper 的 `--acme-ip-certs` 那套，要開 80 埠），或使用者自己的網域加 DNS-01。
+
+## 8. 執行環境
+
+| 環境 | 背景執行 | 建置 | 備註 |
+|---|---|---|---|
+| VPS、Pi、Mac 的 CLI | 不是問題 | 原生 | 正式版；可以用 systemd 或 launchd 常駐 |
+| 我們自己的 iOS App | 每次任務用 `BGContinuedProcessingTask`（iOS 26 起） | 原生，`--no-default-features`（不含範本） | 不用 Network Extension，所以 5.4 不適用，個人帳號就能上架 |
+| iSH | `cat /dev/location > /dev/null &`（iSH 官方 wiki 的做法，耗電） | `i586-unknown-linux-musl` | iSH 是沒有 JIT 的 32 位元 x86 模擬，WireGuard 加密會很慢。屬於 2.5.2 風險類，只能當備案 |
+| rootshell | 未知 | WASM，接 rootshell 的 socket ABI | 2.5.2 風險類，只能當備案 |
+| Pythonista、Juno、a-Shell 的 Python | — | 不行 | 載入不了原生程式碼 |
+
+### iOS App 的任務流程
+
+1. 網頁需要中繼時，用通用連結或 URL scheme 叫起 relay App，參數帶上這次預計要傳的位元組數。
+2. App 在前景送出 `BGContinuedProcessingTask`，總進度設成這個位元組數，用 `strategy = .fail`；然後自己打開 `https://<網站>/#job=...` 回到 Safari。
+3. 進度回報實際轉送的位元組數。系統會在鎖定畫面顯示進度，附停止鈕。
+4. 網頁透過 Wisp 告訴 App 工作結束，App 就結束任務；閒置太久也自動結束。
+5. 識別碼要用 bundle ID 開頭，並列在 `BGTaskSchedulerPermittedIdentifiers` 裡。同一個識別碼註冊兩次，App 會被結束，所以每次用 `<bundle id>.relay.<UUID>`。
+6. 系統結束任務的原因，可能是使用者按了停止，也可能是系統收回時間，兩者分不出來。
+
+## 9. 建議的開發順序
+
+1. **先用 Go 的 tsnet 做原型**：`ListenTLS` 自動處理 ts.net 憑證，`Dial` 直接連 iPhone，加上現成的 Wisp 伺服器。用它驗證模式 B 能跑通，並量直連與 DERP 的速度。這支原型也可以直接當 VPS 和 Pi 的正式版。範本用 `go:embed` 內建，build tag `no_sideinstall_template` 可以拿掉；`go:embed` 讀不到上層目錄，所以建置前用 `go generate` 把 `templates/` 複製進來。
+2. **再寫 Rust 的可攜版**：sans-IO 核心加各環境的轉接層，給 iOS App、iSH、WASM 環境用。
+
+## 10. 待驗證
+
+- 同一支 iPhone 上兩個 tailnet 節點，外層 UDP 能不能直連。relay 送出的 UDP 是連到 iPhone 自己的 Wi-Fi IP 和 Tailscale App 的埠。失敗會退回 DERP，功能還在，只是變慢。
+- tailscale-rs 的 disco 夠不夠讓 Tailscale App 改走直連。
+- `BGContinuedProcessingTask` 送出後，App 自己開回 Safari，任務會不會被收掉；進度停住多久會被系統收回（例如等 Apple 雙重認證的時候）。
+- 捷徑自動化叫起 App，算不算使用者的操作（關係到半自動續簽）。
+- iSH 裡的實際傳輸速度。
+- 網頁經 Wisp 探測配對埠的實際速度，決定要不要做通用探測 API。
+- 審查：relay App 不碰 2.5.2，也不受 5.4 管，但它的用途是「讓網頁安裝 App」，審查會不會挑剔還不知道。
+
+## 參考
+
+- [tailscale-rs README](https://github.com/tailscale/tailscale-rs)
+- [tailscale-rs ARCHITECTURE](https://raw.githubusercontent.com/tailscale/tailscale-rs/main/ARCHITECTURE.md)
+- [Tailscale: Enabling HTTPS](https://tailscale.com/docs/how-to/set-up-https-certificates)
+- [Tailscale: Custom DERP servers](https://tailscale.com/docs/reference/derp-servers/custom-derp-servers)
+- [tsnet（ListenTLS、Dial）](https://pkg.go.dev/tailscale.com/tsnet)
+- [Wisp protocol](https://github.com/MercuryWorkshop/wisp-protocol)
+- [iSH wiki: Running in background](https://github.com/ish-app/ish/wiki/Running-in-background)
+- [Headscale features](https://github.com/juanfont/headscale/blob/main/docs/about/features.md)

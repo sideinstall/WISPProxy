@@ -1,0 +1,21 @@
+[package]
+name = "relay-config"
+description = "Config file, allowlist policy and built-in templates for the Wisp relay"
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[features]
+default = ["template-sideinstall"]
+# Built-in allow rules for Sideinstall Web (templates/sideinstall.toml).
+# The iOS App Store build turns this off with --no-default-features, so the app
+# carries nothing specific to that project.
+template-sideinstall = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = { version = "0.9", default-features = false, features = ["std", "parse", "serde"] }
+
+# Its own workspace: not part of any other.
+[workspace]
