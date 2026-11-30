@@ -29,6 +29,7 @@ import (
 	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/sideinstall/WISPProxy/config"
+	"github.com/sideinstall/WISPProxy/mdns"
 	"github.com/sideinstall/WISPProxy/server"
 )
 
@@ -174,6 +175,11 @@ func main() {
 		}
 		opts.DialTailnet = node.ts.Dial
 		opts.Tailnet = node.info
+		opts.Peers = node
+	} else if len(cfg.Tailnet) > 0 {
+		// Direct mode: browse the LAN. Without allow.tailnet rules no
+		// address could be listed, so it stays at "none".
+		opts.Peers = lanPeers{mdns.NewBrowser()}
 	}
 
 	var manager *autocert.Manager

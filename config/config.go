@@ -493,6 +493,18 @@ func (c *Config) TailnetAllowed(ip netip.Addr, port uint16) bool {
 	return false
 }
 
+// AddressAllowed reports whether some allow.tailnet rule covers ip on any
+// port, so a page could dial it at all. GET /api/peers lists only these.
+// relay-config's Config::address_allowed is the same check.
+func (c *Config) AddressAllowed(ip netip.Addr) bool {
+	for _, r := range c.Tailnet {
+		if r.Cidr.Contains(ip) && len(r.Ports) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // InternetAllowed reports whether the relay may dial this internet host
 // name. IP literals are never allowed here. After resolving the name, check
 // every address with IsPublicAddress too, so a name can't point back into a

@@ -3,3 +3,5 @@
 /cmd/wispproxy/wispproxy
 # Local state (tsnet keys, ACME certificates) if pointed here
 /state/
+# Rust build output (rust/relay-config is its own workspace)
+target/

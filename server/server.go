@@ -1,6 +1,6 @@
 // Package server is the relay's HTTP side: the Wisp WebSocket endpoint
-// (/wisp/), which opens TCP connections the config allows, and
-// GET /api/status.
+// (/wisp/), which opens TCP connections the config allows, GET /api/status
+// and GET /api/peers.
 package server
 
 import (
@@ -59,6 +59,8 @@ type Options struct {
 	Lookup LookupFunc
 	// Tailnet, if set, reports the relay's tailnet name and addresses.
 	Tailnet func() *TailnetInfo
+	// Peers lists hosts for GET /api/peers. Nil reports source "none".
+	Peers PeerSource
 	// Listeners are reported by /api/status, e.g. "http 0.0.0.0:8790".
 	Listeners []string
 	// Dev is reported by /api/status: the --dev preset is in use.
@@ -74,12 +76,13 @@ type Options struct {
 	Verbose bool
 }
 
-// Server serves the Wisp endpoint and the status API.
+// Server serves the Wisp endpoint and the HTTP API.
 type Server struct {
 	opts        Options
 	cfg         *config.Config
 	mux         *http.ServeMux
 	tailnetDial bool
+	ownAddrs    func() []netip.Addr
 	sessions    atomic.Int64
 	streams     atomic.Int64
 	started     time.Time
@@ -103,6 +106,7 @@ func New(opts Options) *Server {
 		opts.Lookup = net.DefaultResolver.LookupNetIP
 	}
 	s := &Server{opts: opts, cfg: opts.Config, mux: http.NewServeMux(), started: time.Now()}
+	s.ownAddrs = s.hostAddrs
 	if opts.DialTailnet == nil {
 		s.opts.DialTailnet = opts.DialInternet
 	} else {
@@ -111,6 +115,7 @@ func New(opts Options) *Server {
 	s.mux.HandleFunc("/wisp/{$}", s.handleWisp)
 	s.mux.HandleFunc("/wisp", s.handleWisp)
 	s.mux.HandleFunc("/api/status", s.handleStatus)
+	s.mux.HandleFunc("/api/peers", s.handlePeers)
 	return s
 }
 

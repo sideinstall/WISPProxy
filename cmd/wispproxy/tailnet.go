@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/tsnet"
 
 	"github.com/sideinstall/WISPProxy/server"
@@ -87,4 +89,49 @@ func (n *tailnetNode) listen(ctx context.Context, certs *certFiles) (net.Listene
 
 func (n *tailnetNode) info() *server.TailnetInfo {
 	return n.self.Load()
+}
+
+// Source and Peers make the node the server's PeerSource.
+func (n *tailnetNode) Source() string { return "tailnet" }
+
+// Peers lists the node's tailnet peers by their first IPv4 address.
+func (n *tailnetNode) Peers(ctx context.Context) ([]server.Peer, error) {
+	if n.self.Load() == nil {
+		return nil, errors.New("the tailnet node isn't up yet")
+	}
+	lc, err := n.ts.LocalClient()
+	if err != nil {
+		return nil, err
+	}
+	st, err := lc.Status(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var peers []server.Peer
+	for _, p := range st.Peer {
+		// Other users' nodes shared in; `tailscale status` hides them too.
+		if p.ShareeNode {
+			continue
+		}
+		for _, ip := range p.TailscaleIPs {
+			if ip.Is4() {
+				peers = append(peers, server.Peer{IP: ip, Name: peerName(p, ip.String()), OS: p.OS, Online: p.Online})
+				break
+			}
+		}
+	}
+	return peers, nil
+}
+
+// peerName is the first label of the peer's MagicDNS name, the machine name
+// the admin console shows. HostName, what the node calls itself, is only a
+// fallback.
+func peerName(p *ipnstate.PeerStatus, ip string) string {
+	if name, _, _ := strings.Cut(p.DNSName, "."); name != "" {
+		return name
+	}
+	if p.HostName != "" {
+		return p.HostName
+	}
+	return ip
 }

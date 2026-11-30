@@ -205,3 +205,30 @@ func TestMerge(t *testing.T) {
 		t.Errorf("summary:\n%s", base.Summary())
 	}
 }
+
+// Go only: relay-config has no address_allowed yet.
+func TestAddressAllowed(t *testing.T) {
+	c := mustParse(t, `
+		[[allow.tailnet]]
+		cidr = "192.168.1.0/24"
+		ports = ["62078"]
+		[[allow.tailnet]]
+		cidr = "100.64.0.0/10"
+		ports = ["49152-65535"]
+	`)
+	for addr, want := range map[string]bool{
+		"192.168.1.20":        true, // one allowed port is enough
+		"::ffff:192.168.1.20": true,
+		"100.101.102.103":     true,
+		"192.168.2.20":        false,
+		"10.0.0.1":            false,
+		"fd7a:115c:a1e0::1":   false,
+	} {
+		if got := c.AddressAllowed(ip(addr)); got != want {
+			t.Errorf("%s: %v, want %v", addr, got, want)
+		}
+	}
+	if mustParse(t, "").AddressAllowed(ip("192.168.1.20")) {
+		t.Error("empty config allowed an address")
+	}
+}

@@ -80,6 +80,8 @@ tailscale-rs 的現況（0.7.1，2026-11-06）：已實作 tailnet 上的 TCP �
   - `POST /api/probe`：選用，預設不做，見下方。
 - **設定連結**：`https://<網站>/#gw=<wss 網址>&key=<金鑰>`，同時印成 QR code。網站網址由使用者填在 relay 的設定裡，relay 不內建任何網站。
 
+Go 版的 `GET /api/peers`（2026-12-01）跟上面的設計有幾點不同。回應是 `{"source": ..., "peers": [{"ip", "name", "os", "online"}]}`，不回報直連或 DERP。`ip` 只放 IPv4，同一個 IP 只列一次，依名稱排序，不列 relay 自己的位址，也只列某條 `allow.tailnet` 規則涵蓋的位址。存取規則跟 Wisp 的 WebSocket 一樣：`Origin` 不在 `allowed_origins` 裡就回 403，比 `/api/status` 嚴，因為這份清單會透露網路裡有哪些裝置。`source` 說明清單從哪裡來：`tailnet` 是 `--tailnet` 時 relay 自己節點的 peer；`mdns` 是直連模式（包括 `--dev`）在區網用 mDNS 找 `_remotepairing._tcp`、`_remotepairing-manual-pairing._tcp` 和 `_apple-mobdev2._tcp`，結果快取 10 秒；`self` 保留給只回報自己位址的 relay，例如以後放在 VPN App 裡的那種；`none` 表示沒有來源。找不到裝置或 mDNS 失敗時一樣回 200，失敗的話 `peers` 是空的，`error` 寫原因。
+
 ### 通用探測 API（選用）
 
 只有量過、確定網頁經 Wisp 探測太慢時才做。規則全部由呼叫端提供，relay 不知道自己在找什麼：

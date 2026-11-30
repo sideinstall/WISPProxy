@@ -219,6 +219,12 @@ impl Config {
             .any(|r| r.cidr.contains(ip) && r.ports.iter().any(|p| p.contains(port)))
     }
 
+    /// Whether some tailnet rule covers this address on any port, so a page
+    /// could dial it at all. The relay's GET /api/peers lists only these.
+    pub fn address_allowed(&self, ip: IpAddr) -> bool {
+        self.tailnet.iter().any(|r| r.cidr.contains(ip) && !r.ports.is_empty())
+    }
+
     /// Whether the relay may dial this internet host name. IP literals are
     /// never allowed here. After resolving the name, check every address with
     /// [`is_public_address`] too, so a name can't point back into a private
@@ -287,6 +293,7 @@ mod tests {
         assert_eq!(config, Config::default());
         assert!(!config.origin_allowed("https://example.org"));
         assert!(!config.tailnet_allowed(ip("100.64.0.1"), 49152));
+        assert!(!config.address_allowed(ip("100.64.0.1")));
         assert!(!config.internet_allowed("gsa.apple.com", 443));
     }
 
@@ -306,6 +313,9 @@ mod tests {
         assert!(config.tailnet_allowed(ip("::ffff:100.101.102.103"), 50000));
         assert!(!config.tailnet_allowed(ip("100.101.102.104"), 49152));
         assert!(!config.tailnet_allowed(ip("100.101.102.103"), 22));
+        assert!(config.address_allowed(ip("100.101.102.103")));
+        assert!(config.address_allowed(ip("::ffff:100.101.102.103")));
+        assert!(!config.address_allowed(ip("100.101.102.104")));
 
         assert!(config.internet_allowed("gsa.apple.com", 443));
         assert!(config.internet_allowed("GSA.Apple.com.", 443));

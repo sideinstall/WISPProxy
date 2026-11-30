@@ -291,6 +291,37 @@ wispproxy --config dev.example.toml --listen 0.0.0.0:8790
 
   `mode` is `tailnet` when `allow.tailnet` destinations go through the
   proxy's own tailnet node, `direct` otherwise.
+- **`GET /api/peers`**: the hosts a page could connect to, so it can offer a
+  list instead of asking for an IP address.
+
+  ```json
+  {"source":"tailnet",
+   "peers":[{"ip":"100.101.102.103","name":"iphone171","os":"iOS","online":true}]}
+  ```
+
+  Same access rule as the WebSocket: the `Origin` header must be in
+  `allowed_origins`, otherwise 403. This is stricter than `/api/status`,
+  because the list maps out the network behind the proxy. Allowed origins get
+  the same CORS headers as `/api/status`.
+
+  `source` says where the list comes from:
+
+  | `source` | When | What |
+  |---|---|---|
+  | `tailnet` | `--tailnet` | The proxy's own node's peers. `name` is the first label of the MagicDNS name, `os` and `online` are what Tailscale reports |
+  | `mdns` | Direct mode, including `--dev` | A one-shot mDNS browse of the LAN for `_remotepairing._tcp` (iOS 17+ devices), `_remotepairing-manual-pairing._tcp` (Apple TV and Vision Pro waiting to be paired) and `_apple-mobdev2._tcp` (Wi-Fi sync). Legacy unicast queries go out of each interface with a private IPv4 address, answers are collected for 1.5 seconds, and the result is reused for 10 seconds. Only private and carrier-grade NAT addresses; `online` is always true |
+  | `self` | Reserved | A relay that reports only its own address, such as one inside a VPN app. wispproxy doesn't use it |
+  | `none` | Direct mode without `allow.tailnet` rules | Nothing to list |
+
+  `peers` has IPv4 addresses only, one entry per address, sorted by name.
+  Only addresses some `allow.tailnet` rule covers are listed, and never the
+  proxy's own. `os` is `iOS`, `tvOS`, `visionOS`, `macOS` and so on, or `""`
+  when unknown. If discovery fails, the status is still 200, `peers` is
+  empty and `error` says why:
+
+  ```json
+  {"source":"mdns","peers":[],"error":"no up, multicast-capable network interface with a private IPv4 address"}
+  ```
 
 ## Protocol details
 
@@ -342,7 +373,7 @@ wispproxy --config dev.example.toml --listen 0.0.0.0:8790
 ## Development
 
 ```sh
-go test ./...                                  # config, codec, end-to-end server tests
+go test ./...                                  # config, codec, mDNS parsing, end-to-end server tests
 go test -tags no_sideinstall_template ./...    # the build without the template
 go test -race ./...
 ```
@@ -367,7 +398,8 @@ go test -race ./...
 ```
 cmd/wispproxy/   the command: flags, listeners, ACME, tailnet (tsnet), --dev preset
 config/          config file, allow rules, built-in templates
-server/          WebSocket endpoint, Wisp sessions and streams, dial policy, /api/status
+server/          WebSocket endpoint, Wisp sessions and streams, dial policy, /api/status, /api/peers
+mdns/            one-shot mDNS browse of the LAN, for /api/peers in direct mode
 wisp/            Wisp packet encoding
 deploy/          systemd unit
 interop/         test against the TypeScript client
