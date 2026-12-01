@@ -10,13 +10,14 @@ import (
 )
 
 // devPorts are the ports the --dev preset allows on this host's private
-// subnets: where iOS puts its pairing and tunnel listeners, and where a LAN
-// pairing helper would listen.
+// subnets: where iOS puts its pairing and tunnel listeners, and where a
+// separate LAN pairing helper would listen.
 const devPorts = "49152-65535"
 
 // devPreset builds the --dev config: the sideinstall template (if built
-// in), this host's private IPv4 subnets on devPorts, and the Vite dev
-// server's origins on localhost and on this host's own addresses.
+// in, with the listener and mDNS rules pairing needs), this host's private
+// IPv4 subnets on devPorts, and the Vite dev server's origins on localhost
+// and on this host's own addresses.
 func devPreset() (*config.Config, string, error) {
 	var b strings.Builder
 	b.WriteString("# wispproxy --dev\n")

@@ -6,21 +6,59 @@ streams multiplexed over one WebSocket. The proxy opens the real connections.
 
 Run it on any network the iPhone (or any browser) can reach that has internet
 access: a Linux box or VM at home, a VPS, or as its own node on a tailnet.
+Pages can also listen for connections and send UDP (multicast too) through it
+with the [socket extension](#socket-extension), which is how Sideinstall Web
+pairs an iPhone when the proxy is on the iPhone's Wi-Fi, and reach it on the
+LAN without a certificate over the [WebRTC entry](#webrtc-entry---rtc).
 
 A config file decides which pages may connect and which destinations they may
 reach. **Nothing is allowed by default.** The built-in `sideinstall` template
 carries the rules [Sideinstall Web](https://github.com/sideinstall/SideInstall)
 needs.
 
+- [Tailnet, LAN and exit: three switches](#tailnet-lan-and-exit-three-switches)
 - [Which setup gives a certificate Safari trusts](#which-setup-gives-a-certificate-safari-trusts)
 - [Install](#install)
 - [Config file](#config-file)
-- [Deploy](#deploy): [VPS](#on-a-vps), [behind a reverse proxy](#behind-a-reverse-proxy), [home server](#on-a-home-linux-box-or-vm), [tailnet](#on-a-tailnet), [systemd](#systemd)
+- [Deploy](#deploy): [VPS](#on-a-vps), [behind a reverse proxy](#behind-a-reverse-proxy), [on the iPhone's LAN](#on-the-iphones-lan---lan), [tailnet](#on-a-tailnet), [systemd](#systemd)
 - [Local development (`--dev`)](#local-development---dev)
+- [Socket extension](#socket-extension)
+- [WebRTC entry (`--rtc`)](#webrtc-entry---rtc)
 - [HTTP endpoints](#http-endpoints)
 - [Protocol details](#protocol-details)
 - [Security notes](#security-notes)
 - [Development](#development)
+
+## Tailnet, LAN and exit: three switches
+
+Where the proxy reaches devices is set by three independent switches. None of
+them changes the allow rules: every destination still needs one.
+
+| Switch | What it does |
+|---|---|
+| `--tailnet` | The proxy joins your tailnet as a node of its own. It serves `wss://<hostname>.<tailnet>.ts.net/wisp/` with Tailscale's certificate, lists tailnet peers in [`/api/peers`](#http-endpoints), and dials what the tailnet owns through that node: tailnet addresses (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and the subnet routes other nodes advertise (the node accepts them). |
+| `--lan` | This host's own LAN is used: `/api/peers` lists Apple devices found on it with mDNS. It changes no dialing, and serves nothing by itself: pages reach the proxy through `--listen`, `--tls-cert`, `--acme`, `--tailnet` or `--rtc`. `--dev` turns it on. |
+| exit | Where everything the tailnet doesn't own leaves from: other addresses (an iPhone on a LAN) and the internet hosts of `allow.internet`. By default this host itself (the local exit). `--exit-node <name or Tailscale IP>` (needs `--tailnet`) sends it out of a Tailscale exit node instead; while that node is offline or unknown, those connections are refused, never sent from this host. |
+
+Without `--tailnet`, everything is dialed from this host. Host names are
+always resolved by the proxy and checked to be public before they are dialed
+through the exit.
+
+For [Sideinstall Web](https://github.com/sideinstall/SideInstall), three
+setups. Pairing works in each of them when the proxy's host is on the
+iPhone's Wi-Fi (same L2 network): the page announces itself over mDNS and
+takes the iPhone's connection through the [socket extension](#socket-extension),
+with the `sideinstall` template's rules.
+
+| Setup | Flags | Safari connects to | Installing |
+|---|---|---|---|
+| Tailnet only | `--tailnet` | `wss://<hostname>.<tailnet>.ts.net/wisp/` (Tailscale's certificate), through the Tailscale app on the iPhone | Works: the proxy reaches the iPhone over the tailnet |
+| LAN only | `--lan` and `--rtc :8791` (or a listener with a certificate Safari trusts: `--tls-cert/--tls-key`, `--acme`, or `--listen` behind a TLS reverse proxy) | The [WebRTC entry](#webrtc-entry---rtc), with the link the proxy prints | Works if the proxy reaches the iPhone directly (no NAT between them) |
+| Both | `--tailnet --lan` | `wss://<hostname>.<tailnet>.ts.net/wisp/`, through the Tailscale app | Works over the tailnet |
+
+The two with `--tailnet` can add `--exit-node` to send what the tailnet
+doesn't own (Apple's and the anisette servers' hosts, LAN addresses) out of a
+Tailscale exit node instead of from the proxy's host.
 
 ## Which setup gives a certificate Safari trusts
 
@@ -35,9 +73,11 @@ whose certificate Safari already trusts:
 | Behind a TLS reverse proxy | `--listen 127.0.0.1:8790 --trust-proxy` | Whatever Caddy, nginx or Cloudflare Tunnel serves (usually Let's Encrypt) | Yes |
 | Tailnet node | `--tailnet --hostname wisp` | Tailscale's Let's Encrypt certificate for `wisp.<tailnet>.ts.net`. The tailnet needs MagicDNS and HTTPS Certificates turned on, and the iPhone needs Tailscale connected | Yes |
 | Your own certificate | `--tls-cert fullchain.pem --tls-key privkey.pem` | From a public CA (for example certbot with a DNS-01 challenge, which also works for a name that points at a LAN address): trusted. Self-signed: only after you install it on the iPhone and turn it on under Settings › General › About › Certificate Trust Settings | Yes, if the certificate is trusted |
+| WebRTC entry | `--rtc :8791` | None: the [link](#webrtc-entry---rtc) the proxy prints carries its certificate's fingerprint | Yes, from the proxy's LAN (or tailnet), over a WebRTC data channel instead of a WebSocket |
 | Plain HTTP | `--listen 0.0.0.0:8790` | None (`ws://`) | No: only from http pages, such as a dev server on `http://localhost:5173` |
 
 Listeners can be combined, for example `--listen 127.0.0.1:8790 --tailnet`.
+`--lan` and `--exit-node` add no listener.
 
 ## Install
 
@@ -82,6 +122,8 @@ allowed_origins = ["https://sideinstall.github.io"]   # pages allowed to connect
 max_streams = 256                    # open streams per WebSocket (0: no limit)
 max_new_streams_per_second = 500     # per WebSocket (0: no limit)
 connect_timeout_ms = 2000            # (0: the system's own timeout)
+max_listeners = 8                    # socket extension, per WebSocket (0: no limit)
+max_udp_sockets = 8                  # socket extension, per WebSocket (0: no limit)
 
 [[allow.tailnet]]                    # destinations by address
 cidr = "192.168.1.0/24"              # an address or CIDR, IPv4 or IPv6
@@ -90,14 +132,26 @@ ports = ["49152-65535"]              # "443" or "49152-65535"
 [[allow.internet]]                   # destinations by host name
 hosts = ["anisette.example.net", "*.example.org", "p*-buy.itunes.apple.com"]
 ports = ["443"]
+
+[[allow.listen]]                     # socket extension: listeners and UDP sockets on this host
+protocols = ["tcp", "udp"]           # optional; default both
+address = "0.0.0.0/0"                # local addresses that may be bound
+ports = ["0", "50890"]               # local ports; "0": the system picks one
+from = ["192.168.1.0/24"]            # optional: who may connect or send in (default: local addresses)
+
+[[allow.udp]]                        # socket extension: where datagrams may go, groups to join
+cidr = "224.0.0.251/32"
+ports = ["5353"]
 ```
 
 - **Origins** are `scheme://host[:port]`, compared with the WebSocket's
   `Origin` header (case and a default port don't matter).
 - **`allow.tailnet`** rules match destinations given as IP addresses. With
-  `--tailnet` they are dialed through the proxy's own tailnet node. Otherwise
-  they are dialed directly, so they cover whatever the host can reach: its LAN,
-  or the tailnet through the host's own Tailscale.
+  `--tailnet`, the ones the tailnet owns (tailnet addresses, other nodes'
+  subnet routes) are dialed through the proxy's own tailnet node and the rest
+  through the [exit](#tailnet-lan-and-exit-three-switches). Without it they
+  are dialed directly, so they cover whatever the host can reach: its LAN, or
+  the tailnet through the host's own Tailscale.
 - **`allow.internet`** rules match host names only, never IP addresses.
   `*.example.org` matches any name under example.org but not example.org
   itself. A `*` inside the leftmost label (`p*-buy.itunes.apple.com`) never
@@ -105,9 +159,13 @@ ports = ["443"]
   dialed: a name that resolves to loopback, a private network, link-local,
   carrier-grade NAT or the tailnet is refused, which stops DNS rebinding.
 - A destination no rule covers is refused with "blocked".
+- **`allow.listen`** and **`allow.udp`** rules are the firewall of the
+  [socket extension](#socket-extension): what pages may listen on or bind,
+  who may connect or send in, and where their datagrams may go.
 - **Templates** hold only `description` and allow rules; they can't add
   origins or change limits.
-- UDP streams are always refused.
+- Wisp's own UDP streams (connected, type `0x02`) are always refused; pages
+  send UDP through the socket extension's UDP sockets instead.
 
 ## Deploy
 
@@ -170,26 +228,52 @@ location /wisp/ {
 The proxy must keep the `Origin` header (Caddy and nginx do by default) and
 use HTTP/1.1 to wispproxy.
 
-### On a home Linux box or VM
+### On the iPhone's LAN (`--lan`)
 
-The iPhone reaches the box on the same Wi-Fi, and the box has internet. An
-https page still needs a trusted certificate, so the simplest options are:
+A Linux box, VM (with bridged networking) or Mac on the iPhone's Wi-Fi, with
+internet. `--lan` lists the iPhone in `/api/peers`; the `sideinstall`
+template's [socket extension](#socket-extension) rules let the page pair
+through the proxy. The simplest way in for Safari is the
+[WebRTC entry](#webrtc-entry---rtc), which needs no certificate:
 
-- `--tailnet` (below): the iPhone connects through Tailscale and the
-  certificate comes from Tailscale.
+```sh
+wispproxy --config /etc/wispproxy/wispproxy.toml --lan \
+  --rtc :8791 --rtc-state /var/lib/wispproxy/rtc.json
+```
+
+Open the link it prints (or scan its QR code) on the iPhone. Or give Safari a
+listener with a certificate it trusts:
+
 - `--tls-cert` with a certificate for a name you own, from certbot's DNS-01
   challenge (no inbound port needed), with the name pointing at the box's
-  LAN address.
-- A Cloudflare Tunnel to `--listen 127.0.0.1:8790` (the proxy is then
-  reachable from the internet; keep the allow rules tight).
+  LAN address:
 
-Add your LAN to the config to reach an iPhone on it directly:
+  ```sh
+  wispproxy --config /etc/wispproxy/wispproxy.toml --lan \
+    --tls-cert /etc/letsencrypt/live/wisp.example.com/fullchain.pem \
+    --tls-key /etc/letsencrypt/live/wisp.example.com/privkey.pem
+  ```
+
+- `--acme`, if the name points at the box and port 443 is reachable from the
+  internet.
+- A Cloudflare Tunnel (or another TLS reverse proxy) to
+  `--listen 127.0.0.1:8790` (the proxy is then reachable from the internet;
+  keep the allow rules tight).
+- Or skip the certificate: add `--tailnet` and let Safari come in over
+  Tailscale ([both](#tailnet-and-lan-together)).
+
+Add your LAN to the config to reach an iPhone on it directly (installing
+needs that; pairing doesn't: the iPhone connects to the proxy):
 
 ```toml
 [[allow.tailnet]]
 cidr = "192.168.1.0/24"
 ports = ["49152-65535"]
 ```
+
+Installing works when the proxy reaches the iPhone without NAT in between;
+pairing only when the proxy is on the iPhone's own Wi-Fi, where the page's
+mDNS announcements reach the iPhone.
 
 ### On a tailnet
 
@@ -210,11 +294,23 @@ certificate.
 3. The page uses `wss://wisp.<tailnet>.ts.net/wisp/`. The first connection
    waits a few seconds while the certificate is issued.
 
-`allow.tailnet` rules are dialed through this node, so the proxy reaches
-tailnet devices even when the host itself isn't on the tailnet. The node name
-appears in public Certificate Transparency logs; don't use a name that
-identifies you. The state directory holds the node's keys and certificate;
-keep it.
+Tailnet addresses, and the subnet routes other nodes advertise, are dialed
+through this node, so the proxy reaches tailnet devices even when the host
+itself isn't on the tailnet. Everything else (other addresses, internet hosts)
+leaves from the host, unless `--exit-node` names a Tailscale exit node for it:
+
+```sh
+wispproxy --config wispproxy.toml --tailnet --hostname wisp --exit-node home-router
+```
+
+The exit node must offer to be one (`tailscale set --advertise-exit-node`,
+approved in the admin console). While it is offline or unknown, those
+connections fail as unreachable and the log says why; they never fall back to
+the host. `/api/status` reports it under `exit`.
+
+The node name appears in public Certificate Transparency logs; don't use a
+name that identifies you. The state directory holds the node's keys and
+certificate; keep it.
 
 Options: `--ephemeral` registers an ephemeral node; `--control-url` uses
 another coordination server such as Headscale. Headscale doesn't issue ts.net
@@ -223,6 +319,19 @@ that points at the node's tailnet address; the tailnet listener then uses it
 (add `--tls-listen=` to skip the extra listener on the host's own network).
 tsnet uploads its logs to Tailscale; set `TS_NO_LOGS_NO_SUPPORT=true` to turn
 that off.
+
+#### Tailnet and LAN together
+
+On a box on the iPhone's Wi-Fi, `--tailnet --lan` gives both: Safari comes in
+over Tailscale (no certificate of your own), the proxy installs over the
+tailnet, and the page pairs over the LAN through it.
+
+```sh
+TS_AUTHKEY=tskey-auth-... wispproxy --config wispproxy.toml \
+  --tailnet --hostname wisp --lan --state-dir /var/lib/wispproxy/tsnet
+```
+
+`/api/peers` then lists tailnet peers and the LAN's Apple devices together.
 
 ### systemd
 
@@ -240,8 +349,9 @@ journalctl -u wispproxy -f
 ```
 
 Put `TS_AUTHKEY=...` (first `--tailnet` start) in `/etc/wispproxy/env`.
-Always pass `--state-dir` and `--acme-cache` under `/var/lib/wispproxy`: a
-dynamic user has no home directory for the defaults.
+Always pass `--state-dir`, `--acme-cache` and `--rtc-state` under
+`/var/lib/wispproxy`: a dynamic user has no home directory for the defaults.
+The WebRTC link and its QR code are in the journal.
 
 ## Local development (`--dev`)
 
@@ -252,9 +362,11 @@ dev server:
 wispproxy --dev
 ```
 
-`--dev` listens on `0.0.0.0:8790` (unless `--listen` is given) and allows:
+`--dev` turns on `--lan`, listens on `0.0.0.0:8790` (unless `--listen` is
+given) and allows:
 
-- the `sideinstall` template;
+- the `sideinstall` template, with its [socket extension](#socket-extension)
+  rules, so the page can pair through the proxy without a separate helper;
 - this host's private IPv4 subnets on ports 49152-65535 (an iPhone or a
   pairing helper on the same LAN);
 - pages from `http://localhost:5173`, `http://127.0.0.1:5173`,
@@ -273,6 +385,105 @@ To choose the rules yourself, use [`dev.example.toml`](dev.example.toml):
 wispproxy --config dev.example.toml --listen 0.0.0.0:8790
 ```
 
+## Socket extension
+
+Wisp gives a page outgoing TCP streams. The socket extension, a Wisp v2
+extension (`0xF0`, version 1), adds what a socket API has beyond that: TCP
+listeners whose connections become streams, unconnected UDP sockets that send
+to any address (multicast too), and the host's interface list. The proxy runs
+no protocol of its own on top: the config's `allow.listen` and `allow.udp`
+rules decide what a page may do. [`docs/sockets.md`](docs/sockets.md) is the
+full contract.
+
+- **Negotiation.** The server's INFO lists `0xF0` with the version, `1`; a
+  client that lists it too may use the rest. Without it the new stream types
+  are refused as invalid (`0x41`).
+- **TCP listener** (CONNECT stream type `0xF1`, with the local address and
+  port to bind; `""` is every address, port 0 lets the system pick). The
+  proxy answers BOUND (`0xF1`) with the port and the addresses it can be
+  reached on. Each connection the rule's `from` lets in becomes a stream
+  with an ID the proxy picks (top bit set), announced with ACCEPT (`0xF2`)
+  on the listener's stream; it then works like any TCP stream. CLOSE on the
+  listener stops listening; accepted streams stay open.
+- **UDP socket** (stream type `0xF2`). BOUND, then a CONTINUE. Each DATA is
+  one datagram with its own address and port: the destination from the
+  page, the source from the proxy. SOCKOPT (`0xF3`) picks the multicast
+  interface (a name, an IPv4 address, or `*`: each multicast datagram goes
+  out of every LAN interface), the TTL and multicast loopback, and joins
+  groups.
+- **INTERFACES** (`0xF4`): the host's interfaces as JSON, each marked `lan`
+  or not by the rule `/api/peers`' mDNS browse uses (up, multicast, not
+  loopback, point-to-point, a tunnel or a virtual bridge, with a private
+  IPv4 address).
+- **Rules.** `allow.listen` rules say which local addresses (`address`, a
+  CIDR) and ports (`"0"`: the system picks) a page may bind, for which
+  `protocols` (`tcp`, `udp`; default both), and `from` where connections and
+  datagrams may come (default: local addresses, that is private, link-local,
+  carrier-grade NAT and tailnet, and loopback). Binding a family's
+  unspecified address needs a rule for its whole space, `0.0.0.0/0` or
+  `::/0`. `allow.udp` rules say where datagrams may go, by address (no host
+  names), and which multicast groups a socket may join.
+- **Refusals.** A bind no rule allows is closed as blocked (`0x48`), a
+  datagram to a destination no rule allows closes its socket the same way,
+  and connections and datagrams from outside `from` are dropped. Each is
+  logged with the client and the reason.
+- **Limits.** `max_listeners` and `max_udp_sockets` per session (default 8
+  each), counted with `max_streams`. Everything a session opened closes
+  with it.
+
+For Sideinstall Web's pairing, the `sideinstall` template allows a TCP
+listener on port 50890 or one the system picks (IPv4 and IPv6) and an IPv4
+UDP socket on a port the system picks that may send to the mDNS group
+(`224.0.0.251`, port 5353), all from local addresses only.
+iOS's Settings › Privacy & Security › Developer Mode › "Pair with …" lists
+the hosts announced over mDNS on the iPhone's network and connects to the
+one picked: the page announces itself through the proxy and takes that
+connection. The pairing itself (keys, the code) runs in the page.
+
+## WebRTC entry (`--rtc`)
+
+A page served over https can open `wss://` only to a host whose certificate
+it trusts, which a proxy on a LAN rarely has. WebRTC needs none: the
+proxy's certificate fingerprint travels in a link.
+
+```sh
+wispproxy --config wispproxy.toml --lan --rtc :8791
+```
+
+`--rtc <addr>` takes Wisp sessions over WebRTC data channels on that UDP
+address, and prints a link and its QR code at startup:
+
+```
+https://sideinstall.github.io/#/settings?relay=192.0.2.10:8791&rtc=<ufrag>.<password>.<fingerprint>
+```
+
+- `relay` lists the IPv4 addresses of the proxy's LAN interfaces (or the
+  address `--rtc` names) with the port. With `--tailnet` the tailnet node
+  answers on its IPv4 too, and the link is printed again with that address
+  once the node is up.
+- `rtc` is the ICE username fragment, the ICE password and the SHA-256
+  fingerprint of the proxy's self-signed certificate (base64url). They are
+  kept in `--rtc-state` (default `<user config dir>/wispproxy/rtc.json`,
+  mode 0600), so a link keeps working across restarts. `--rtc-rotate` makes
+  new ones; links printed before stop working.
+- `--site <url>` sets the page the link opens (default
+  `https://sideinstall.github.io/`). `--rtc-from <cidrs>` limits whose checks
+  are answered (default: local addresses).
+
+The page builds the proxy's offer from the link (ICE-lite, the proxy as the
+DTLS server), answers it, and opens a pre-negotiated data channel (id 0).
+The proxy never sees that answer, as with the
+[pairing helper](https://github.com/sideinstall/PairingHelper): it answers
+the STUN checks signed with its password, runs DTLS and SCTP
+([pion](https://github.com/pion)), and then the same Wisp v2 session a
+WebSocket gets, with the same rules, limits and logs; there is no `Origin`
+to check. Several pages can be connected at once. `/api/status` reports
+`"rtc":{"port":8791}`, never the link's secrets.
+
+**The link is a credential.** Anyone who has it, and reaches the port from
+an address `--rtc-from` allows, can use the proxy within its rules. Share it
+only with your own devices, and rotate it if it leaks.
+
 ## HTTP endpoints
 
 - **`/wisp/`** (also `/wisp`): the Wisp WebSocket. The `Origin` header must be
@@ -281,16 +492,28 @@ wispproxy --config dev.example.toml --listen 0.0.0.0:8790
   they can read it.
 
   ```json
-  {"name":"wispproxy","version":"0.1.0","mode":"tailnet","dev":false,
-   "listeners":["tailnet wisp:443 (Tailscale certificate)"],
+  {"name":"wispproxy","version":"0.1.0","mode":"tailnet","dev":false,"lan":true,
+   "rtc":{"port":8791},
+   "exit":{"kind":"local"},
+   "listeners":["webrtc udp [::]:8791","tailnet wisp:443 (Tailscale certificate)"],
    "tailnet":{"name":"wisp.example-tailnet.ts.net","ips":["100.101.102.103","fd7a:115c:a1e0::1"]},
    "connections":1,"streams":3,"templates":["sideinstall"],
-   "limits":{"max_streams":256,"max_new_streams_per_second":500,"connect_timeout_ms":2000},
+   "limits":{"max_streams":256,"max_new_streams_per_second":500,"connect_timeout_ms":2000,
+             "max_listeners":8,"max_udp_sockets":8},
    "uptime_secs":42}
   ```
 
-  `mode` is `tailnet` when `allow.tailnet` destinations go through the
-  proxy's own tailnet node, `direct` otherwise.
+  - `mode` is `tailnet` when the proxy is a tailnet node (`--tailnet`) and
+    dials what the tailnet owns through it, `direct` when it dials everything
+    from the host.
+  - `lan` is `--lan`. `rtc` is the [WebRTC entry](#webrtc-entry---rtc)'s
+    UDP port, only with `--rtc`. `connections` counts WebSockets and WebRTC
+    channels alike.
+  - `exit` is where everything the tailnet doesn't own leaves from:
+    `{"kind":"local"}` (this host), or
+    `{"kind":"tailscale","node":"home-router","online":true}` with
+    `--exit-node`; `online` is false while the exit node can't carry
+    connections.
 - **`GET /api/peers`**: the hosts a page could connect to, so it can offer a
   list instead of asking for an IP address.
 
@@ -309,9 +532,10 @@ wispproxy --config dev.example.toml --listen 0.0.0.0:8790
   | `source` | When | What |
   |---|---|---|
   | `tailnet` | `--tailnet` | The proxy's own node's peers. `name` is the first label of the MagicDNS name, `os` and `online` are what Tailscale reports |
-  | `mdns` | Direct mode, including `--dev` | A one-shot mDNS browse of the LAN for `_remotepairing._tcp` (iOS 17+ devices), `_remotepairing-manual-pairing._tcp` (Apple TV and Vision Pro waiting to be paired) and `_apple-mobdev2._tcp` (Wi-Fi sync). Legacy unicast queries go out of each interface with a private IPv4 address, answers are collected for 1.5 seconds, and the result is reused for 10 seconds. Only private and carrier-grade NAT addresses; `online` is always true |
+  | `mdns` | `--lan` (including `--dev`) | A one-shot mDNS browse of the LAN for `_remotepairing._tcp` (iOS 17+ devices), `_remotepairing-manual-pairing._tcp` (Apple TV and Vision Pro waiting to be paired) and `_apple-mobdev2._tcp` (Wi-Fi sync). Legacy unicast queries go out of each LAN interface (up, multicast, not a tunnel or virtual, with a private IPv4 address), answers are collected for 1.5 seconds, and the result is reused for 10 seconds. Only private and carrier-grade NAT addresses; `online` is always true |
+  | `tailnet+mdns` | `--tailnet --lan` | Both lists in one, asked at the same time. Each peer has `"via":"tailnet"` or `"via":"lan"`. An address both list appears once, as the tailnet's. If one source fails, `error` names it and the other's peers are still listed |
   | `self` | Reserved | A relay that reports only its own address, such as one inside a VPN app. wispproxy doesn't use it |
-  | `none` | Direct mode without `allow.tailnet` rules | Nothing to list |
+  | `none` | Neither `--tailnet` nor `--lan`, or `--lan` without `allow.tailnet` rules | Nothing to list |
 
   `peers` has IPv4 addresses only, one entry per address, sorted by name.
   Only addresses some `allow.tailnet` rule covers are listed, and never the
@@ -320,15 +544,17 @@ wispproxy --config dev.example.toml --listen 0.0.0.0:8790
   empty and `error` says why:
 
   ```json
-  {"source":"mdns","peers":[],"error":"no up, multicast-capable network interface with a private IPv4 address"}
+  {"source":"mdns","peers":[],"error":"no LAN interface (up, multicast-capable, not a tunnel or virtual, with a private IPv4 address)"}
   ```
 
 ## Protocol details
 
 - **Wisp v1.** Wisp v2 is used when the client asks for a WebSocket
-  subprotocol (any one): the proxy sends INFO (version 2.0, with the
-  stream-open confirmation extension), waits for the client's INFO, then sends
-  the initial CONTINUE. No v2 password or key authentication yet.
+  subprotocol (any one), and always over the WebRTC entry: the proxy sends
+  INFO (version 2.0, with the stream-open confirmation extension `0x05` and
+  the [socket extension](#socket-extension) `0xF0`), waits for the client's
+  INFO, then sends the initial CONTINUE. No v2 password or key
+  authentication yet.
 - **Initial CONTINUE** on stream 0: 128 packets per stream.
 - **Connect confirmation.** Once a stream's TCP connection is up, the proxy
   sends a CONTINUE for it (the v2 stream-open confirmation; a harmless extra
@@ -337,25 +563,27 @@ wispproxy --config dev.example.toml --listen 0.0.0.0:8790
 - **Flow control.** Each stream buffers up to 4 times the advertised packets.
   A new CONTINUE (128 minus what's still queued) goes out every 64 packets
   written to the destination. WebSocket messages from clients may be up to
-  1 MiB; DATA to clients is at most 64 KiB.
+  1 MiB (over WebRTC, 256 KiB); DATA to clients is at most 64 KiB.
 - **Close reasons** for a stream that couldn't open:
 
   | Reason | Meaning |
   |---|---|
-  | `0x41` | invalid CONNECT (no host, port 0, unknown stream type) |
+  | `0x41` | invalid CONNECT (no host, port 0, unknown stream type, a stream ID with the top bit set), or a malformed socket extension request |
   | `0x42` | unreachable (no such host, no route) |
   | `0x43` | connect timed out (`connect_timeout_ms`) |
   | `0x44` | connection refused |
-  | `0x48` | blocked: no allow rule covers it, a host name resolved only to non-public addresses, or UDP |
-  | `0x49` | throttled: `max_streams` or `max_new_streams_per_second` |
+  | `0x48` | blocked: no allow rule covers it, a host name resolved only to non-public addresses, or a Wisp UDP stream |
+  | `0x49` | throttled: `max_streams`, `max_new_streams_per_second`, `max_listeners` or `max_udp_sockets` |
 
   An open stream closes with `0x02` when the destination closes its side,
-  `0x03` on a network error.
+  `0x03` on a network error (for a listener or UDP socket, also when the bind
+  fails).
 - When the client closes a stream, data it sent before the CLOSE is still
   written to the destination (for up to 10 seconds), then the connection is
   closed.
 - The proxy pings each WebSocket every 30 seconds and drops it if no pong
-  comes back within 20.
+  comes back within 20. A WebRTC page that stops checking in (ICE consent)
+  for 60 seconds is dropped.
 
 ## Security notes
 
@@ -367,13 +595,26 @@ wispproxy --config dev.example.toml --listen 0.0.0.0:8790
 - Host names are matched before resolving, and only public addresses are
   dialed, so an allowed name can't be pointed at your LAN.
 - IP addresses are reachable only through `allow.tailnet` rules.
+- `allow.listen` and `allow.udp` are the firewall for the
+  [socket extension](#socket-extension): a page can listen only where a rule
+  says, connections and datagrams come in only from its `from` (local
+  addresses unless the rule says otherwise), and datagrams go only where an
+  `allow.udp` rule says. A listener is reachable from wherever the host is,
+  within `from`: keep `from` narrow, and the ports closed to the internet in
+  front of the host.
+- The [WebRTC entry](#webrtc-entry---rtc)'s link holds its password: anyone
+  with the link, from an address `--rtc-from` allows, can use the proxy
+  within its rules, like a page from an allowed origin. `--rtc-rotate`
+  revokes it.
+- With `--exit-node`, connections the exit node should carry are refused
+  while it is down; they never leave from the host instead.
 - Traffic through the proxy is whatever the page sends; for Sideinstall Web it
   is end-to-end encrypted (TLS to Apple, encrypted device pairing).
 
 ## Development
 
 ```sh
-go test ./...                                  # config, codec, mDNS parsing, end-to-end server tests
+go test ./...                                  # config, codec, mDNS parsing, routing, end-to-end server, socket extension and WebRTC tests
 go test -tags no_sideinstall_template ./...    # the build without the template
 go test -race ./...
 ```
@@ -391,15 +632,19 @@ go test -race ./...
   freshly built wispproxy: `node interop/interop.mts` with a SideInstall clone
   next to this one (Node 24; `WISPPROXY_BIN` to use an existing binary,
   `WISP_DIALER` for another path to the client).
+- [`docs/sockets.md`](docs/sockets.md) is the socket extension's and the
+  WebRTC entry's contract, which clients are written against.
 - `docs/spec.zh-TW.md` is the original design (Traditional Chinese).
 
 ## Layout
 
 ```
-cmd/wispproxy/   the command: flags, listeners, ACME, tailnet (tsnet), --dev preset
+cmd/wispproxy/   the command: flags, listeners, ACME, tailnet (tsnet), exit node, WebRTC entry, --dev preset
 config/          config file, allow rules, built-in templates
-server/          WebSocket endpoint, Wisp sessions and streams, dial policy, /api/status, /api/peers
-mdns/            one-shot mDNS browse of the LAN, for /api/peers in direct mode
+server/          WebSocket endpoint, Wisp sessions and streams, socket extension, dial policy and routing, /api/status, /api/peers
+rtc/             WebRTC entry (--rtc): STUN, DTLS, SCTP and data channels, state file, link and QR code
+netif/           this host's interfaces and the LAN rule
+mdns/            one-shot mDNS browse of the LAN, for /api/peers with --lan
 wisp/            Wisp packet encoding
 deploy/          systemd unit
 interop/         test against the TypeScript client

@@ -184,3 +184,35 @@ func TestPeersSelfKeepsOwnAddress(t *testing.T) {
 		t.Errorf("list %+v", list)
 	}
 }
+
+func TestPeersMerged(t *testing.T) {
+	tailnet := &fakePeers{source: "tailnet", peers: []Peer{
+		peer("100.101.102.103", "iphone171", "iOS", true),
+		peer("192.168.1.40", "seen-twice", "iOS", false),
+	}}
+	lan := &fakePeers{source: "mdns", peers: []Peer{
+		peer("192.168.1.30", "Jos-iPhone", "iOS", true),
+		peer("192.168.1.40", "", "", true), // the same address: one entry, the tailnet's first
+	}}
+	s := newPeersServer(t, MergePeers(ViaSource{"tailnet", tailnet}, ViaSource{"lan", lan}))
+	w := getPeers(s, "GET", testOrigin)
+	list := decodePeers(t, w)
+	want := []Peer{
+		{IP: netip.MustParseAddr("100.101.102.103"), Name: "iphone171", OS: "iOS", Online: true, Via: "tailnet"},
+		{IP: netip.MustParseAddr("192.168.1.30"), Name: "Jos-iPhone", OS: "iOS", Online: true, Via: "lan"},
+		{IP: netip.MustParseAddr("192.168.1.40"), Name: "seen-twice", OS: "iOS", Online: true, Via: "tailnet"},
+	}
+	if list.Source != "tailnet+mdns" || list.Error != "" || !reflect.DeepEqual(list.Peers, want) {
+		t.Errorf("got %+v\nwant %+v", list, want)
+	}
+	if !strings.Contains(w.Body.String(), `{"ip":"192.168.1.30","name":"Jos-iPhone","os":"iOS","online":true,"via":"lan"}`) {
+		t.Errorf("body %s", w.Body)
+	}
+
+	// One source failing still lists the other's.
+	lan.err, lan.peers = errors.New("no up, multicast-capable network interface"), nil
+	list = decodePeers(t, getPeers(s, "GET", testOrigin))
+	if list.Error != "mdns: no up, multicast-capable network interface" || len(list.Peers) != 2 {
+		t.Errorf("list %+v", list)
+	}
+}

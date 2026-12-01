@@ -95,6 +95,11 @@ func (c Cidr) String() string {
 	return c.prefix.String()
 }
 
+// Prefix returns the network.
+func (c Cidr) Prefix() netip.Prefix {
+	return c.prefix
+}
+
 // HostPattern is a host name, or a pattern with one `*` in its leftmost label:
 //   - `gsa.apple.com` matches only itself.
 //   - `*.example.com` matches any name under example.com, but not example.com.
@@ -220,6 +225,22 @@ func publicV6(b [16]byte) bool {
 	}
 	// Global unicast (2000::/3) only, minus documentation (2001:db8::/32).
 	return seg(0)&0xe000 == 0x2000 && !(seg(0) == 0x2001 && seg(1) == 0x0db8)
+}
+
+// IsLocalAddress reports whether ip is a "local" address: private (RFC 1918,
+// ULA fc00::/7, which holds the tailnet's IPv6 range), link-local,
+// carrier-grade NAT (100.64.0.0/10, also the tailnet's IPv4 range) or
+// loopback. It is the default `from` of allow.listen rules.
+func IsLocalAddress(ip netip.Addr) bool {
+	ip = ip.Unmap().WithZone("")
+	if ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLoopback() {
+		return true
+	}
+	if ip.Is4() {
+		o := ip.As4()
+		return o[0] == 100 && o[1]&0xc0 == 64
+	}
+	return false
 }
 
 // parseIP parses an address the way Rust's IpAddr::from_str does: no zones,

@@ -1,0 +1,207 @@
+# Socket extension and WebRTC entry
+
+Wisp gives a page outgoing TCP (and connected UDP) streams. Some pages also
+need what a socket API has beyond that: listening for connections from the
+LAN, and sending UDP to any address, multicast included (an mDNS
+announcement, say). This extension adds those as generic operations. The
+proxy runs no protocol of its own on top: what a page may do is decided by
+the config's allow rules, the proxy's firewall.
+
+It also describes the WebRTC entry: Wisp over a WebRTC data channel, for a
+proxy on a LAN with no certificate a browser trusts.
+
+Everything here is version 1. Integers are little-endian, as in Wisp.
+
+## Negotiation
+
+Wisp v2 only (over WebSocket the client asks for a subprotocol; over WebRTC
+it is always v2). The server's INFO lists extension `0xF0` ("sockets", in
+the private range) with a one-byte payload: the version, `1`. A client that
+wants it lists `0xF0` with the same payload in its own INFO. Without it on
+both sides, a CONNECT with the stream types below is refused like any
+unknown one (CLOSE `0x41`, invalid), a SOCKOPT closes its stream with
+`0x41`, and an INTERFACES request is ignored (a CLOSE on stream 0 would end
+the whole session).
+
+## Stream types (CONNECT)
+
+CONNECT keeps its layout: stream type (u8), port (u16), host (UTF-8). Two new
+stream types:
+
+| Type | Name | `host`, `port` |
+|---|---|---|
+| `0xF1` | TCP listener | Local address to listen on and local port. `""` is the unspecified address (every address of the host, IPv4 and IPv6; see the `address` rule below); port `0` lets the system pick |
+| `0xF2` | UDP socket | Local address and port to bind, as above. Not connected: each datagram carries its own address |
+
+`host` is an IP address (IPv6 may be in brackets, or carry a zone like
+`fe80::1%en0`; IPv4-mapped IPv6 counts as IPv4), never a host name.
+
+The server checks the allow rules (below) and then:
+
+- on success sends **BOUND** on that stream, and for a UDP socket also a
+  CONTINUE with its buffer (flow control for the client's DATA, as on any
+  stream);
+- on failure sends CLOSE: `0x48` blocked (no rule allows it), `0x41` invalid
+  (malformed address, or a stream ID with the top bit set), `0x03` network
+  error (the bind itself failed, for example the port is taken), `0x49`
+  throttled (`max_streams`, `max_listeners`, `max_udp_sockets` or
+  `max_new_streams_per_second`).
+
+## Packet types
+
+| Type | Name | Direction | Stream | Payload |
+|---|---|---|---|---|
+| `0xF1` | BOUND | server → client | listener or socket | port (u16) the system bound, then the addresses it can be reached on, UTF-8, comma-separated: the bound address, or for the unspecified address every address (link-local included, without zones) of the host's up, non-loopback interfaces, in the families bound |
+| `0xF2` | ACCEPT | server → client | listener | new stream ID (u32), peer port (u16), peer address (UTF-8; IPv4-mapped IPv6 as IPv4, link-local IPv6 with its zone) |
+| `0xF3` | SOCKOPT | client → server | socket | option (u8), value |
+| `0xF4` | INTERFACES | both | 0 | client: empty (a request); server: JSON, below |
+
+### Listener
+
+- Each incoming connection the rules let in becomes a new stream, announced
+  with ACCEPT on the listener's stream. The new stream is then an ordinary
+  TCP stream, as if the client had opened it: the server sends a CONTINUE
+  with its buffer, then DATA and CLOSE work as usual in both directions.
+- Stream IDs the server picks have the top bit set (`0x80000000` and up).
+  Clients never use those for CONNECT.
+- Connections from addresses the rule doesn't let in are closed at once and
+  logged; the client isn't told. So are connections that would go over
+  `max_streams`.
+- The client never sends DATA on a listener stream; DATA or a SOCKOPT there
+  closes it (`0x41`). CLOSE from the client stops listening; connections
+  already accepted stay open. An ACCEPT may still arrive just after the
+  client's CLOSE; the client takes that stream or closes it.
+
+### UDP socket
+
+- `""` binds an IPv4 and an IPv6 socket on the same port, for each family
+  a rule covers; datagrams go out of the one for their destination's family.
+- Each DATA packet is one datagram: port (u16), address length (u8),
+  address (UTF-8), then the datagram. From the client it names the
+  destination: an IP address (IPv6 may carry a zone, `ff02::fb%en0`); a
+  host name, port 0 or a malformed header closes the stream (`0x41`). From
+  the server, the source: IPv4-mapped IPv6 as IPv4, link-local IPv6 with
+  its zone.
+- Client datagrams use the stream's flow control like any DATA.
+- A datagram to a destination no rule allows closes the stream (CLOSE `0x48`)
+  and is logged. Datagrams from sources the rule doesn't let in are dropped
+  and logged (once per source). Datagrams to a family the socket didn't bind,
+  and ones the system fails to send, are dropped, as UDP would.
+- SOCKOPTs apply in order with the datagrams around them, also when sent
+  before BOUND (they wait for the bind). They aren't DATA and take no
+  buffer.
+- SOCKOPT options; a refused or failed option closes the stream with the
+  matching reason: an unknown option, a value of the wrong size, an unknown
+  interface or a group of a family the socket didn't bind `0x41`, a group no
+  `allow.udp` rule covers `0x48`, the system refusing `0x03`:
+
+| Option | Name | Value | Default |
+|---|---|---|---|
+| `0x01` | multicast interface | UTF-8: an interface name, one of its IPv4 addresses, or `*`: every interface INTERFACES marks `lan`, each multicast datagram sent once on each. Applies to both families (IPv4 only if the interface has an IPv4 address) | the system's choice |
+| `0x02` | multicast TTL / hop limit | u8, both families | the system's (often 1) |
+| `0x03` | join group | UTF-8 group address, optionally `%` and an interface name or `*` (every `lan` interface; also when omitted; none, or failing on all of them, is `0x03`). The group must be a destination some `allow.udp` rule covers, on any port | none |
+| `0x04` | multicast loopback | u8, 0 or 1 | the system's |
+
+### INTERFACES
+
+The server answers with a JSON array of the host's up, non-loopback
+interfaces:
+
+```json
+[{"name":"eth0","index":2,"lan":true,"addrs":["192.0.2.10/24","2001:db8::10/64","fe80::1/64"]}]
+```
+
+`lan` follows the LAN rule used elsewhere (the mDNS browse of `/api/peers`):
+up, multicast, not loopback or point-to-point, not a tunnel or virtual
+interface by name, with a private IPv4 address. `addrs` carry no zones.
+
+## Allow rules
+
+The config's `[allow]` gets two more rule kinds. As before, nothing is
+allowed unless a rule says so, and templates may carry them.
+
+```toml
+[[allow.listen]]                  # TCP listeners and UDP sockets on this host
+protocols = ["tcp", "udp"]        # optional; default both
+address = "0.0.0.0/0"             # local addresses that may be bound (CIDR)
+ports = ["0", "50890"]            # local ports; "0" lets the system pick
+from = ["192.168.0.0/16"]         # who may connect in, or send datagrams in (CIDRs)
+
+[[allow.udp]]                     # where datagrams may go, and which groups may be joined
+cidr = "224.0.0.251/32"
+ports = ["5353"]
+```
+
+- `address`: binding the unspecified address of a family (`0.0.0.0`, `::`)
+  needs a rule whose `address` is that family's whole space, `0.0.0.0/0` or
+  `::/0`. `""` binds each family such a rule covers (both: a dual-stack TCP
+  listener, or two UDP sockets on one port); if neither, it is blocked.
+- `protocols`: `"tcp"` and `"udp"`, nothing else; `ports`: `"0"` only on its
+  own, never in a range. Empty lists are config errors.
+- `from`: optional. Omitted means "local" addresses only: private
+  (RFC 1918, ULA), link-local, CGNAT/tailnet and loopback. `["0.0.0.0/0",
+  "::/0"]` lets anyone in. It is checked against the rules that allowed the
+  bind for the peer's address family.
+- `allow.udp` destinations are addresses only (no host names); multicast
+  and unicast alike.
+- Limits (`[limits]`): `max_listeners` (per WebSocket or data channel,
+  default 8) and `max_udp_sockets` (default 8), counted with `max_streams`;
+  0 means no limit, as for the others.
+
+## WebRTC entry
+
+`--rtc <addr>` (UDP, e.g. `:8791`) accepts Wisp sessions over WebRTC data
+channels, so a page served over https can reach a proxy on its LAN without a
+certificate it trusts: the DTLS certificate's fingerprint travels in a link,
+not through a CA. The page is the browser's RTCPeerConnection; the proxy is
+ICE-lite and never sees the page's SDP, as the pairing helper does
+(sideinstall/PairingHelper `src/rtc`, and the web app's
+`lib/helper-rtc.ts`, which builds the offer below).
+
+- The proxy keeps an ICE username fragment (8 letters and digits), an ICE
+  password (24) and a self-signed ECDSA P-256 certificate in a state file
+  (`--rtc-state`, default the user config dir's `wispproxy/rtc.json`, JSON,
+  mode 0600), so a link keeps working across restarts. `--rtc-rotate` makes
+  new ones.
+- One UDP socket (`:8791` takes both families) serves every page, told apart
+  by address (RFC 7983: STUN 0-3, DTLS 20-63) and by the page's ufrag. With
+  `--tailnet` and no address in `--rtc`, the tailnet node's IPv4 answers on
+  the same port too, and the link is printed again with it once the node is
+  up.
+- It prints a link and a QR code:
+  `<site>#/settings?relay=<ip>:<port>,<ip>:<port>&rtc=<ufrag>.<pwd>.<fingerprint>`
+  where the addresses are its `lan` interfaces' IPv4 addresses (and, with
+  `--tailnet`, its tailnet IPv4) with the `--rtc` port, or the address
+  `--rtc` names, and the fingerprint is the certificate's SHA-256 in
+  base64url without padding (43 characters). `--site` sets `<site>` (default
+  `https://sideinstall.github.io/`; a fragment in it is replaced).
+- The offer the page builds from it: `a=ice-lite`, one `m=application`
+  section (`UDP/DTLS/SCTP webrtc-datachannel`), `a=setup:passive` (the proxy
+  is the DTLS server), `a=sctp-port:5000`, `a=max-message-size:262144`, and
+  one host candidate per address.
+- STUN binding requests are answered when their USERNAME starts with the
+  proxy's ufrag and a colon (and the page's ufrag follows), their
+  MESSAGE-INTEGRITY checks out with the proxy's password and their
+  FINGERPRINT, if any, too; the source address must be one the `--rtc-from`
+  CIDRs allow (default the "local" set above). The answer carries
+  XOR-MAPPED-ADDRESS, MESSAGE-INTEGRITY and FINGERPRINT. Other requests get
+  no answer and are logged. DTLS is taken only from addresses whose checks
+  were answered.
+- DTLS 1.2, the proxy the server, the extended master secret required. The
+  page must present a certificate, as WebRTC requires, but it isn't checked
+  (the page's answer, with its fingerprint, never comes back: the link's
+  password is the credential; treat the link like one).
+- Over DTLS and SCTP, the page opens a pre-negotiated data channel, id 0,
+  ordered and reliable. Each message is one Wisp packet, at most 262144
+  bytes either way; binary (PPID 53) and string (51) messages alike, empty
+  ones ignored; the proxy sends binary. The session is Wisp v2 with the
+  server's INFO first, and then exactly the session a WebSocket gets: the
+  same rules and limits, `allowed_origins` aside (there is no Origin).
+  Several pages may be connected at once (up to 32).
+- A page has 30 seconds from its first answered check to open the channel,
+  and is dropped after 60 seconds without a check or a DTLS record (browsers
+  check every few seconds). When a session ends, the proxy sends an SCTP
+  ABORT and a DTLS close_notify, and leaves that page's checks unanswered
+  for 2 minutes, so its browser sees the connection fail.
+- `/api/status` reports `"rtc": {"port": <the --rtc port>}`, never the
+  link's secrets.

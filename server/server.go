@@ -1,6 +1,8 @@
-// Package server is the relay's HTTP side: the Wisp WebSocket endpoint
-// (/wisp/), which opens TCP connections the config allows, GET /api/status
-// and GET /api/peers.
+// Package server is the relay's HTTP side and its Wisp sessions: the Wisp
+// WebSocket endpoint (/wisp/), which opens TCP connections the config allows
+// and, with the socket extension (docs/sockets.md), TCP listeners and UDP
+// sockets; GET /api/status and GET /api/peers. ServeChannel runs the same
+// sessions over other transports, such as the WebRTC entry's data channels.
 package server
 
 import (
@@ -39,6 +41,11 @@ type DialFunc func(ctx context.Context, network, address string) (net.Conn, erro
 // LookupFunc resolves a host name, like net.Resolver.LookupNetIP.
 type LookupFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
 
+// ExitNodeFunc reports on a Tailscale exit node (--exit-node): its name,
+// and an error saying why it can't carry connections right now (unknown to
+// the tailnet, offline, the relay's node not up yet), nil when it can.
+type ExitNodeFunc func(ctx context.Context) (name string, err error)
+
 // TailnetInfo describes the relay's own tailnet node, for /api/status.
 type TailnetInfo struct {
 	Name string   `json:"name"`
@@ -48,12 +55,23 @@ type TailnetInfo struct {
 // Options configure a Server.
 type Options struct {
 	Config *config.Config
-	// DialTailnet dials destinations allowed by allow.tailnet rules: through
-	// the relay's own tailnet node in --tailnet mode. Nil dials them
-	// directly, for destinations the host itself can reach (its LAN, or the
-	// host's own Tailscale).
+	// DialTailnet dials through the relay's own tailnet node (--tailnet).
+	// Destinations the tailnet owns go through it: tailnet addresses
+	// (100.64.0.0/10, fd7a:115c:a1e0::/48) and TailnetRoutes; with ExitNode,
+	// everything else too. Nil: the relay isn't a tailnet node, and
+	// everything is dialed from the host.
 	DialTailnet DialFunc
-	// DialInternet dials resolved internet destinations. Nil uses net.Dialer.
+	// TailnetRoutes lists the subnet routes other tailnet nodes advertise,
+	// which go through DialTailnet too. Nil: none.
+	TailnetRoutes func() []netip.Prefix
+	// ExitNode, with DialTailnet, makes a Tailscale exit node the exit
+	// (--exit-node): destinations the tailnet doesn't own (other addresses,
+	// resolved host names) are dialed through DialTailnet, which sends them
+	// out of the exit node, and refused while ExitNode reports an error.
+	// Nil: the exit is the host itself (DialInternet).
+	ExitNode ExitNodeFunc
+	// DialInternet dials from the host itself: the local exit. Nil uses
+	// net.Dialer.
 	DialInternet DialFunc
 	// Lookup resolves internet host names. Nil uses net.DefaultResolver.
 	Lookup LookupFunc
@@ -65,6 +83,14 @@ type Options struct {
 	Listeners []string
 	// Dev is reported by /api/status: the --dev preset is in use.
 	Dev bool
+	// LAN is reported by /api/status: the host's own LAN is in use (--lan),
+	// for /api/peers' mDNS browse. It doesn't change how anything is dialed.
+	LAN bool
+	// RTC, if set, is reported by /api/status: the WebRTC entry is on.
+	RTC *RTCInfo
+	// Sockets replaces the socket extension's interface list and multicast
+	// options, for tests. The zero value uses the host's.
+	Sockets SocketHooks
 	// TrustProxy takes the client address and scheme from X-Forwarded-For
 	// and X-Forwarded-Proto, for a relay behind a reverse proxy.
 	TrustProxy bool
@@ -109,6 +135,7 @@ func New(opts Options) *Server {
 	s.ownAddrs = s.hostAddrs
 	if opts.DialTailnet == nil {
 		s.opts.DialTailnet = opts.DialInternet
+		s.opts.ExitNode = nil // an exit node needs a tailnet node
 	} else {
 		s.tailnetDial = true
 	}
@@ -135,10 +162,17 @@ func (s *Server) vlogf(format string, args ...any) {
 type Status struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
-	// Mode is "tailnet" when allow.tailnet destinations are dialed through
-	// the relay's own tailnet node, "direct" otherwise.
-	Mode        string        `json:"mode"`
-	Dev         bool          `json:"dev"`
+	// Mode is "tailnet" when the relay is a tailnet node and dials what the
+	// tailnet owns through it, "direct" when it dials everything from the
+	// host.
+	Mode string `json:"mode"`
+	Dev  bool   `json:"dev"`
+	// LAN: the host's own LAN is in use (--lan).
+	LAN bool `json:"lan"`
+	// RTC is the WebRTC entry, when it is on.
+	RTC *RTCInfo `json:"rtc,omitempty"`
+	// Exit is where destinations the tailnet doesn't own leave from.
+	Exit        ExitInfo      `json:"exit"`
 	Listeners   []string      `json:"listeners"`
 	Tailnet     *TailnetInfo  `json:"tailnet,omitempty"`
 	Connections int64         `json:"connections"`
@@ -146,6 +180,22 @@ type Status struct {
 	Templates   []string      `json:"templates"`
 	Limits      config.Limits `json:"limits"`
 	UptimeSecs  int64         `json:"uptime_secs"`
+}
+
+// ExitInfo is the exit in /api/status: {"kind":"local"}, or
+// {"kind":"tailscale","node":"<name>","online":true|false}.
+type ExitInfo struct {
+	// Kind is "local" (the host itself) or "tailscale" (an exit node).
+	Kind string `json:"kind"`
+	Node string `json:"node,omitempty"`
+	// Online says whether the exit node can carry connections now.
+	Online *bool `json:"online,omitempty"`
+}
+
+// RTCInfo describes the WebRTC entry in /api/status: its UDP port. The
+// link's credentials are never reported.
+type RTCInfo struct {
+	Port int `json:"port"`
 }
 
 // Status reports the relay's state.
@@ -159,6 +209,7 @@ func (s *Server) Status() Status {
 		Version:     Version,
 		Mode:        mode,
 		Dev:         s.opts.Dev,
+		LAN:         s.opts.LAN,
 		Listeners:   s.opts.Listeners,
 		Connections: s.sessions.Load(),
 		Streams:     s.streams.Load(),
@@ -174,6 +225,15 @@ func (s *Server) Status() Status {
 	}
 	if s.opts.Tailnet != nil {
 		st.Tailnet = s.opts.Tailnet()
+	}
+	st.RTC = s.opts.RTC
+	st.Exit = ExitInfo{Kind: "local"}
+	if s.opts.ExitNode != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		name, err := s.opts.ExitNode(ctx)
+		cancel()
+		online := err == nil
+		st.Exit = ExitInfo{Kind: "tailscale", Node: name, Online: &online}
 	}
 	return st
 }
@@ -228,7 +288,16 @@ func (s *Server) handleWisp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws.SetReadLimit(maxMessage)
-	sess := newSession(s, ws, remote, len(offered) > 0)
+	sess := newSession(s, wsConn{ws}, remote, len(offered) > 0)
+	sess.run()
+}
+
+// ServeChannel runs a Wisp v2 session over ch until it ends, then closes
+// ch: the server's INFO first, then the same session a WebSocket gets, with
+// the same rules and limits. There is no Origin to check; whoever opened ch
+// was let in already. remote names the client in logs.
+func (s *Server) ServeChannel(ch Channel, remote string) {
+	sess := newSession(s, channelConn{ch}, remote, true)
 	sess.run()
 }
 

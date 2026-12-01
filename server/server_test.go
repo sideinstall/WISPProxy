@@ -516,8 +516,17 @@ func TestStatusAPI(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
 		t.Fatal(err)
 	}
-	if st.Name != "wispproxy" || st.Mode != "direct" || st.Limits.MaxStreams != 256 {
+	if st.Name != "wispproxy" || st.Mode != "direct" || st.Limits.MaxStreams != 256 || st.Limits.MaxListeners != 8 || st.RTC != nil {
 		t.Errorf("status %+v", st)
+	}
+	// "rtc" only with the WebRTC entry, and only its port.
+	b, _ := json.Marshal(st)
+	if strings.Contains(string(b), `"rtc"`) || strings.Contains(string(b), "pairing") {
+		t.Errorf("status %s", b)
+	}
+	b, _ = json.Marshal(New(Options{RTC: &RTCInfo{Port: 8791}}).Status())
+	if !strings.Contains(string(b), `"rtc":{"port":8791}`) {
+		t.Errorf("status %s", b)
 	}
 
 	req.Header.Set("Origin", "https://evil.example")

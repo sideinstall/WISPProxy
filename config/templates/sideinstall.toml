@@ -14,7 +14,7 @@
 # Rules only add up. To narrow them (for example to one iPhone's address),
 # don't reference the template: copy these rules into your own file instead.
 
-description = "Sideinstall Web: iPhone pairing and tunnel ports on the tailnet, Apple sign-in and developer hosts, Apple's ADI library download, and SideStore's official anisette servers"
+description = "Sideinstall Web: iPhone pairing and tunnel ports on the tailnet, Apple sign-in and developer hosts, Apple's ADI library download, SideStore's official anisette servers, and pairing on this host's LAN (a TCP listener and mDNS announcements)"
 
 # The iPhone's remote pairing listener and the tunnel listener it opens.
 # iOS hands these out upward from 49152. 62078 is lockdownd, which this
@@ -49,3 +49,31 @@ ports = ["443"]
 [[allow.internet]]
 hosts = ["new.ani.sidestore.io", "win.ani.sidestore.io"]
 ports = ["443"]
+
+# Pairing on this host's LAN, with the socket extension. iOS's Settings ›
+# Privacy & Security › Developer Mode › "Pair with …" lists only hosts
+# announced over mDNS on the iPhone's network, and connects to the host it
+# picks. The page announces itself from a UDP socket and takes the iPhone's
+# connection on a TCP listener: port 50890, or one the system picks. Only
+# local addresses (private, link-local, carrier-grade NAT and the tailnet,
+# loopback) may connect in or send in: no `from` list.
+[[allow.listen]]
+protocols = ["tcp"]
+address = "0.0.0.0/0"
+ports = ["0", "50890"]
+
+[[allow.listen]]
+protocols = ["tcp"]
+address = "::/0"
+ports = ["0", "50890"]
+
+[[allow.listen]]
+protocols = ["udp"]
+address = "0.0.0.0/0"
+ports = ["0"]
+
+# The mDNS group the announcements go to (IPv4: the page's UDP sockets bind
+# IPv4 only).
+[[allow.udp]]
+cidr = "224.0.0.251/32"
+ports = ["5353"]

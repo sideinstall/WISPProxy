@@ -8,7 +8,7 @@ import (
 )
 
 // lanPeers lists Apple devices found on the LAN by mDNS, for GET /api/peers
-// in direct mode.
+// with --lan.
 type lanPeers struct {
 	browser *mdns.Browser
 }

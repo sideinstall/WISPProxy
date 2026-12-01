@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,15 +26,74 @@ type Peer struct {
 	// OS is "iOS", "tvOS", "macOS" and so on, or "" when unknown.
 	OS     string `json:"os"`
 	Online bool   `json:"online"`
+	// Via says how the relay reaches the host when the list merges several
+	// sources (MergePeers): "tailnet" or "lan". Empty otherwise.
+	Via string `json:"via,omitempty"`
 }
 
 // PeerSource lists hosts the relay can see, for GET /api/peers.
 type PeerSource interface {
 	// Source names where the list comes from: "tailnet" (the relay's own
-	// tailnet node), "mdns" (a browse of the LAN) or "self" (a relay that
-	// reports only its own address, such as one inside a VPN app).
+	// tailnet node), "mdns" (a browse of the LAN), "self" (a relay that
+	// reports only its own address, such as one inside a VPN app), or
+	// several joined with "+" (MergePeers).
 	Source() string
+	// Peers lists the hosts. With an error it may still return what it
+	// found (MergePeers does, when only some of its sources fail).
 	Peers(ctx context.Context) ([]Peer, error)
+}
+
+// ViaSource is one of MergePeers' sources, with the Via its peers get.
+type ViaSource struct {
+	Via    string // "tailnet" or "lan"
+	Source PeerSource
+}
+
+// MergePeers lists the peers of several sources as one source, named after
+// them all ("tailnet+mdns"). It asks them all at once, marks each peer with
+// its source's Via, and lists the sources' peers in order, so where two
+// list the same address the first one's entry comes first. A source that
+// fails is named in the error; the others' peers are still listed.
+func MergePeers(sources ...ViaSource) PeerSource { return merged(sources) }
+
+type merged []ViaSource
+
+func (m merged) Source() string {
+	names := make([]string, len(m))
+	for i, src := range m {
+		names[i] = src.Source.Source()
+	}
+	return strings.Join(names, "+")
+}
+
+func (m merged) Peers(ctx context.Context) ([]Peer, error) {
+	type result struct {
+		peers []Peer
+		err   error
+	}
+	results := make([]result, len(m))
+	var wg sync.WaitGroup
+	for i, src := range m {
+		wg.Go(func() {
+			results[i].peers, results[i].err = src.Source.Peers(ctx)
+		})
+	}
+	wg.Wait()
+	var all []Peer
+	var failures []string
+	for i, r := range results {
+		if r.err != nil {
+			failures = append(failures, m[i].Source.Source()+": "+r.err.Error())
+		}
+		for _, p := range r.peers {
+			p.Via = m[i].Via
+			all = append(all, p)
+		}
+	}
+	if len(failures) > 0 {
+		return all, errors.New(strings.Join(failures, "; "))
+	}
+	return all, nil
 }
 
 // PeerList is the body of GET /api/peers.
@@ -40,7 +101,8 @@ type PeerList struct {
 	// Source is the PeerSource's, or "none" without one.
 	Source string `json:"source"`
 	Peers  []Peer `json:"peers"`
-	// Error says why discovery failed; Peers is then empty.
+	// Error says why discovery failed. Peers is then empty, or with merged
+	// sources holds what the others found.
 	Error string `json:"error,omitempty"`
 }
 
@@ -56,7 +118,6 @@ func (s *Server) Peers(ctx context.Context) PeerList {
 	found, err := src.Peers(ctx)
 	if err != nil {
 		out.Error = err.Error()
-		return out
 	}
 	own := map[netip.Addr]bool{}
 	// A "self" source lists the relay's own address on purpose.

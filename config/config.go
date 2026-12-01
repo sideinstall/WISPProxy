@@ -21,26 +21,38 @@ type Config struct {
 	// normalized, compared with the Origin header.
 	AllowedOrigins []string
 	Limits         Limits
-	// Tailnet rules: destinations inside the tailnet, dialed through the
-	// relay's own tailnet node (in --dev mode, dialed directly).
+	// Tailnet rules: destinations by address. Those the tailnet owns are
+	// dialed through the relay's own tailnet node with --tailnet; the rest
+	// from the host or a Tailscale exit node.
 	Tailnet []TailnetRule
 	// Internet rules: destinations on the internet, dialed with the
 	// platform's own TCP.
 	Internet []InternetRule
+	// Listen rules: the TCP listeners and UDP sockets pages may open on this
+	// host (the socket extension), and who may connect or send to them.
+	Listen []ListenRule
+	// UDP rules: where pages' UDP sockets may send datagrams, and which
+	// multicast groups they may join.
+	UDP []UDPRule
 	// Templates this config pulled in, in order.
 	Templates []string
 }
 
-// Limits from the [limits] table.
+// Limits from the [limits] table. 0 means no limit, except for
+// ConnectTimeoutMs, where it means the system's own timeout.
 type Limits struct {
 	MaxStreams             uint32 `json:"max_streams"`
 	MaxNewStreamsPerSecond uint32 `json:"max_new_streams_per_second"`
 	ConnectTimeoutMs       uint32 `json:"connect_timeout_ms"`
+	// MaxListeners and MaxUDPSockets cap the socket extension's TCP
+	// listeners and UDP sockets per session; they count as streams too.
+	MaxListeners  uint32 `json:"max_listeners"`
+	MaxUDPSockets uint32 `json:"max_udp_sockets"`
 }
 
 // DefaultLimits are used for any limit the file leaves out.
 func DefaultLimits() Limits {
-	return Limits{MaxStreams: 256, MaxNewStreamsPerSecond: 500, ConnectTimeoutMs: 2000}
+	return Limits{MaxStreams: 256, MaxNewStreamsPerSecond: 500, ConnectTimeoutMs: 2000, MaxListeners: 8, MaxUDPSockets: 8}
 }
 
 type TailnetRule struct {
@@ -50,6 +62,35 @@ type TailnetRule struct {
 
 type InternetRule struct {
 	Hosts []HostPattern
+	Ports []PortRange
+}
+
+// Protocols an allow.listen rule names.
+const (
+	ProtoTCP = "tcp"
+	ProtoUDP = "udp"
+)
+
+// ListenRule lets pages open TCP listeners or UDP sockets on this host.
+type ListenRule struct {
+	// TCP and UDP: the protocols it covers (`protocols`; both by default).
+	TCP, UDP bool
+	// Address covers the local addresses that may be bound. The unspecified
+	// address of a family is covered only by that family's whole space,
+	// 0.0.0.0/0 or ::/0.
+	Address Cidr
+	// Ports are the local ports that may be bound. "0" (a range of {0, 0})
+	// lets the system pick one; no other range includes 0.
+	Ports []PortRange
+	// From lists who may connect in or send datagrams in. Nil: local
+	// addresses only (IsLocalAddress).
+	From []Cidr
+}
+
+// UDPRule lets pages' UDP sockets send datagrams to these addresses and
+// ports, and join the multicast groups among them.
+type UDPRule struct {
+	Cidr  Cidr
 	Ports []PortRange
 }
 
@@ -67,6 +108,8 @@ const (
 	ErrPorts
 	ErrHost
 	ErrEmptyRule
+	// ErrProtocol: an allow.listen protocol other than tcp or udp.
+	ErrProtocol
 )
 
 // Error is a config error. Its message matches relay-config's.
@@ -105,6 +148,8 @@ func (e *Error) Error() string {
 		return fmt.Sprintf("host `%s`: %s", e.Value, e.Reason)
 	case ErrEmptyRule:
 		return fmt.Sprintf("an allow.%s rule has an empty `%s` list", e.Section, e.Field)
+	case ErrProtocol:
+		return fmt.Sprintf("`%s` isn't a protocol: use tcp or udp", e.Value)
 	}
 	return "config error"
 }
@@ -127,6 +172,8 @@ type rawConfig struct {
 type rawAllow struct {
 	Tailnet  []rawTailnetRule
 	Internet []rawInternetRule
+	Listen   []rawListenRule
+	UDP      []rawUDPRule
 }
 
 type rawTailnetRule struct {
@@ -136,6 +183,18 @@ type rawTailnetRule struct {
 
 type rawInternetRule struct {
 	Hosts []string
+	Ports []string
+}
+
+type rawListenRule struct {
+	Protocols []string // nil: not given
+	Address   string
+	Ports     []string
+	From      []string // nil: not given
+}
+
+type rawUDPRule struct {
+	Cidr  string
 	Ports []string
 }
 
@@ -264,13 +323,15 @@ func readConfig(doc table) (*rawConfig, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := checkKeys(limits, " in [limits]", "max_streams", "max_new_streams_per_second", "connect_timeout_ms"); err != nil {
+		if err := checkKeys(limits, " in [limits]", "max_streams", "max_new_streams_per_second", "connect_timeout_ms", "max_listeners", "max_udp_sockets"); err != nil {
 			return nil, err
 		}
 		for key, dst := range map[string]*uint32{
 			"max_streams":                &raw.Limits.MaxStreams,
 			"max_new_streams_per_second": &raw.Limits.MaxNewStreamsPerSecond,
 			"connect_timeout_ms":         &raw.Limits.ConnectTimeoutMs,
+			"max_listeners":              &raw.Limits.MaxListeners,
+			"max_udp_sockets":            &raw.Limits.MaxUDPSockets,
 		} {
 			if v, ok := limits[key]; ok {
 				if *dst, err = asUint32(v, "limits."+key); err != nil {
@@ -314,7 +375,7 @@ func readAllow(v any) (rawAllow, error) {
 	if err != nil {
 		return out, err
 	}
-	if err := checkKeys(allow, " in [allow]", "tailnet", "internet"); err != nil {
+	if err := checkKeys(allow, " in [allow]", "tailnet", "internet", "listen", "udp"); err != nil {
 		return out, err
 	}
 	if v, ok := allow["tailnet"]; ok {
@@ -373,6 +434,75 @@ func readAllow(v any) (rawAllow, error) {
 				return out, err
 			}
 			out.Internet = append(out.Internet, rawInternetRule{Hosts: hosts, Ports: ports})
+		}
+	}
+	if v, ok := allow["listen"]; ok {
+		rules, err := asTables(v, "allow.listen")
+		if err != nil {
+			return out, err
+		}
+		for _, rule := range rules {
+			const where = " in an allow.listen rule"
+			if err := checkKeys(rule, where, "protocols", "address", "ports", "from"); err != nil {
+				return out, err
+			}
+			var raw rawListenRule
+			if v, ok := rule["protocols"]; ok {
+				if raw.Protocols, err = asStrings(v, "allow.listen.protocols"); err != nil {
+					return out, err
+				}
+			}
+			addressV, err := requireKey(rule, "address", where)
+			if err != nil {
+				return out, err
+			}
+			address, ok := addressV.(string)
+			if !ok {
+				return out, syntaxError("`allow.listen.address` must be a string")
+			}
+			raw.Address = address
+			portsV, err := requireKey(rule, "ports", where)
+			if err != nil {
+				return out, err
+			}
+			if raw.Ports, err = asStrings(portsV, "allow.listen.ports"); err != nil {
+				return out, err
+			}
+			if v, ok := rule["from"]; ok {
+				if raw.From, err = asStrings(v, "allow.listen.from"); err != nil {
+					return out, err
+				}
+			}
+			out.Listen = append(out.Listen, raw)
+		}
+	}
+	if v, ok := allow["udp"]; ok {
+		rules, err := asTables(v, "allow.udp")
+		if err != nil {
+			return out, err
+		}
+		for _, rule := range rules {
+			const where = " in an allow.udp rule"
+			if err := checkKeys(rule, where, "cidr", "ports"); err != nil {
+				return out, err
+			}
+			cidrV, err := requireKey(rule, "cidr", where)
+			if err != nil {
+				return out, err
+			}
+			cidr, ok := cidrV.(string)
+			if !ok {
+				return out, syntaxError("`allow.udp.cidr` must be a string")
+			}
+			portsV, err := requireKey(rule, "ports", where)
+			if err != nil {
+				return out, err
+			}
+			ports, err := asStrings(portsV, "allow.udp.ports")
+			if err != nil {
+				return out, err
+			}
+			out.UDP = append(out.UDP, rawUDPRule{Cidr: cidr, Ports: ports})
 		}
 	}
 	return out, nil
@@ -458,7 +588,73 @@ func (c *Config) addRules(allow rawAllow) error {
 		}
 		c.Internet = append(c.Internet, InternetRule{Hosts: hosts, Ports: ports})
 	}
+	for _, rule := range allow.Listen {
+		r := ListenRule{TCP: true, UDP: true}
+		if rule.Protocols != nil {
+			if len(rule.Protocols) == 0 {
+				return &Error{Kind: ErrEmptyRule, Section: "listen", Field: "protocols"}
+			}
+			r.TCP, r.UDP = false, false
+			for _, p := range rule.Protocols {
+				switch p {
+				case ProtoTCP:
+					r.TCP = true
+				case ProtoUDP:
+					r.UDP = true
+				default:
+					return &Error{Kind: ErrProtocol, Value: p}
+				}
+			}
+		}
+		var err error
+		if r.Address, err = ParseCidr(rule.Address); err != nil {
+			return err
+		}
+		if len(rule.Ports) == 0 {
+			return &Error{Kind: ErrEmptyRule, Section: "listen", Field: "ports"}
+		}
+		for _, p := range rule.Ports {
+			pr, err := parseListenPort(p)
+			if err != nil {
+				return err
+			}
+			r.Ports = append(r.Ports, pr)
+		}
+		if rule.From != nil {
+			if len(rule.From) == 0 {
+				return &Error{Kind: ErrEmptyRule, Section: "listen", Field: "from"}
+			}
+			for _, f := range rule.From {
+				cidr, err := ParseCidr(f)
+				if err != nil {
+					return err
+				}
+				r.From = append(r.From, cidr)
+			}
+		}
+		c.Listen = append(c.Listen, r)
+	}
+	for _, rule := range allow.UDP {
+		cidr, err := ParseCidr(rule.Cidr)
+		if err != nil {
+			return err
+		}
+		ports, err := parsePorts(rule.Ports, "udp")
+		if err != nil {
+			return err
+		}
+		c.UDP = append(c.UDP, UDPRule{Cidr: cidr, Ports: ports})
+	}
 	return nil
+}
+
+// parseListenPort parses a port or range like ParsePortRange, and also "0":
+// the system picks the port.
+func parseListenPort(text string) (PortRange, error) {
+	if p, ok := parseRustUint(strings.TrimSpace(text), 16); ok && p == 0 {
+		return PortRange{}, nil
+	}
+	return ParsePortRange(text)
 }
 
 func parsePorts(list []string, section string) ([]PortRange, error) {
@@ -527,6 +723,69 @@ func (c *Config) InternetAllowed(host string, port uint16) bool {
 	return false
 }
 
+// ListenRules returns the allow.listen rules that let a page bind addr and
+// port for protocol (ProtoTCP or ProtoUDP); none if no rule does. Port 0
+// asks the system to pick one, which a rule allows with "0". The
+// unspecified address of a family (0.0.0.0, ::) is covered only by a rule
+// for that family's whole space (0.0.0.0/0, ::/0).
+func (c *Config) ListenRules(protocol string, addr netip.Addr, port uint16) []ListenRule {
+	addr = addr.Unmap().WithZone("")
+	var out []ListenRule
+	for _, r := range c.Listen {
+		if protocol == ProtoTCP && !r.TCP || protocol == ProtoUDP && !r.UDP || protocol != ProtoTCP && protocol != ProtoUDP {
+			continue
+		}
+		if addr.IsUnspecified() {
+			if r.Address.prefix.Bits() != 0 || r.Address.prefix.Addr().Is4() != addr.Is4() {
+				continue
+			}
+		} else if !r.Address.Contains(addr) {
+			continue
+		}
+		if anyPort(r.Ports, port) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// Lets reports whether the rule lets remote connect in or send datagrams
+// in: an address in From, or without From, a local one (IsLocalAddress).
+func (r ListenRule) Lets(remote netip.Addr) bool {
+	remote = remote.Unmap()
+	if r.From == nil {
+		return IsLocalAddress(remote)
+	}
+	for _, c := range r.From {
+		if c.Contains(remote) {
+			return true
+		}
+	}
+	return false
+}
+
+// UDPAllowed reports whether a page's UDP socket may send a datagram to
+// addr:port. Only addresses: allow.udp rules have no host names.
+func (c *Config) UDPAllowed(addr netip.Addr, port uint16) bool {
+	for _, r := range c.UDP {
+		if r.Cidr.Contains(addr) && anyPort(r.Ports, port) {
+			return true
+		}
+	}
+	return false
+}
+
+// UDPGroupAllowed reports whether a page's UDP socket may join the
+// multicast group: some allow.udp rule covers it, on any port.
+func (c *Config) UDPGroupAllowed(group netip.Addr) bool {
+	for _, r := range c.UDP {
+		if r.Cidr.Contains(group) && len(r.Ports) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func anyPort(ports []PortRange, port uint16) bool {
 	for _, p := range ports {
 		if p.Contains(port) {
@@ -576,6 +835,8 @@ func (c *Config) Merge(other *Config) {
 	}
 	c.Tailnet = append(c.Tailnet, other.Tailnet...)
 	c.Internet = append(c.Internet, other.Internet...)
+	c.Listen = append(c.Listen, other.Listen...)
+	c.UDP = append(c.UDP, other.UDP...)
 }
 
 // Summary describes the config in a few lines, for logs and --check.
@@ -583,8 +844,8 @@ func (c *Config) Summary() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "templates: %s\n", listOrNone(c.Templates))
 	fmt.Fprintf(&b, "allowed origins: %s\n", listOrNone(c.AllowedOrigins))
-	fmt.Fprintf(&b, "limits: max_streams=%d max_new_streams_per_second=%d connect_timeout_ms=%d\n",
-		c.Limits.MaxStreams, c.Limits.MaxNewStreamsPerSecond, c.Limits.ConnectTimeoutMs)
+	fmt.Fprintf(&b, "limits: max_streams=%d max_new_streams_per_second=%d connect_timeout_ms=%d max_listeners=%d max_udp_sockets=%d\n",
+		c.Limits.MaxStreams, c.Limits.MaxNewStreamsPerSecond, c.Limits.ConnectTimeoutMs, c.Limits.MaxListeners, c.Limits.MaxUDPSockets)
 	for _, r := range c.Tailnet {
 		fmt.Fprintf(&b, "allow address %s ports %s\n", r.Cidr, portList(r.Ports))
 	}
@@ -595,10 +856,36 @@ func (c *Config) Summary() string {
 		}
 		fmt.Fprintf(&b, "allow host %s ports %s\n", strings.Join(hosts, ", "), portList(r.Ports))
 	}
-	if len(c.Tailnet) == 0 && len(c.Internet) == 0 {
+	for _, r := range c.Listen {
+		var protos []string
+		if r.TCP {
+			protos = append(protos, ProtoTCP)
+		}
+		if r.UDP {
+			protos = append(protos, ProtoUDP)
+		}
+		from := "local addresses"
+		if r.From != nil {
+			list := make([]string, len(r.From))
+			for i, f := range r.From {
+				list[i] = f.String()
+			}
+			from = strings.Join(list, ", ")
+		}
+		fmt.Fprintf(&b, "allow listen %s on %s ports %s from %s\n", strings.Join(protos, ", "), r.Address, portList(r.Ports), from)
+	}
+	for _, r := range c.UDP {
+		fmt.Fprintf(&b, "allow udp to %s ports %s\n", r.Cidr, portList(r.Ports))
+	}
+	if !c.HasRules() {
 		b.WriteString("no allow rules: every destination is blocked\n")
 	}
 	return b.String()
+}
+
+// HasRules reports whether any allow rule is set.
+func (c *Config) HasRules() bool {
+	return len(c.Tailnet) > 0 || len(c.Internet) > 0 || len(c.Listen) > 0 || len(c.UDP) > 0
 }
 
 func listOrNone(items []string) string {

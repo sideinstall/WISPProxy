@@ -12,8 +12,9 @@
 
 # Built-in rules: the iPhone's pairing and tunnel ports on Tailscale
 # addresses (100.64.0.0/10, fd7a:115c:a1e0::/48), Apple's sign-in and
-# developer hosts, and SideStore's anisette servers. `wispproxy --show-template
-# sideinstall` prints them.
+# developer hosts, SideStore's anisette servers, and pairing on this host's
+# LAN through the socket extension (a TCP listener and mDNS announcements).
+# `wispproxy --show-template sideinstall` prints them.
 templates = ["sideinstall"]
 
 [access]
@@ -30,9 +31,13 @@ allowed_origins = [
 max_streams = 256                 # open streams per WebSocket
 max_new_streams_per_second = 500  # per WebSocket; more are refused as throttled
 connect_timeout_ms = 2000         # then the stream fails with "timeout"
+max_listeners = 8                 # socket extension: TCP listeners per WebSocket
+max_udp_sockets = 8               # socket extension: UDP sockets per WebSocket
 
-# An iPhone (or a pairing helper) on your LAN. Without --tailnet, address
-# rules apply to destinations this host reaches directly. Replace the
+# An iPhone (or a pairing helper) on your LAN. Address rules apply to
+# destinations this host reaches directly, unless they are tailnet addresses
+# and --tailnet is on. Pairing through the proxy itself needs no rule here:
+# the template's allow.listen and allow.udp rules cover it. Replace the
 # placeholder with your LAN's subnet.
 [[allow.tailnet]]
 cidr = "192.168.1.0/24"
@@ -42,3 +47,13 @@ ports = ["49152-65535"]
 # [[allow.internet]]
 # hosts = ["anisette.example.net"]
 # ports = ["443"]
+
+# A test server of your own that the page listens for or sends UDP to, for
+# example (documentation addresses; use yours):
+# [[allow.listen]]
+# address = "0.0.0.0/0"
+# ports = ["0"]
+# from = ["192.0.2.0/24"]
+# [[allow.udp]]
+# cidr = "192.0.2.10"
+# ports = ["9999"]

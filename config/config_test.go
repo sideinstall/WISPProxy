@@ -5,6 +5,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"reflect"
 	"strings"
 	"testing"
@@ -132,7 +133,7 @@ func TestRejectsBadInput(t *testing.T) {
 		{"[limits]\nmax_streams = 4294967296", ErrSyntax},
 		{"[limits]\nmax_streams = 1.5", ErrSyntax},
 		{"[limits]\nmax_udp = 1", ErrSyntax},
-		{"[allow.udp]\nports = []", ErrSyntax},
+		{"[allow.udp]\nports = []", ErrSyntax},                     // a table, not an array of tables
 		{"[[allow.tailnet]]\nports = [\"1\"]", ErrSyntax},          // missing cidr
 		{"[[allow.tailnet]]\ncidr = \"100.64.0.0/10\"", ErrSyntax}, // missing ports
 		{"[[allow.tailnet]]\ncidr = \"100.64.0.0/10\"\nports = [443]", ErrSyntax},
@@ -142,6 +143,32 @@ func TestRejectsBadInput(t *testing.T) {
 		{"allow = { internet = [{ hosts = [\"a.example.com\"], ports = [\"443\"], Hosts = [] }] }", ErrSyntax},
 		{"templates = \"sideinstall\"", ErrSyntax},
 		{"not toml", ErrSyntax},
+
+		// allow.listen and allow.udp.
+		{"[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = [\"0\"]\nprotocols = [\"sctp\"]", ErrProtocol},
+		{"[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = [\"0\"]\nprotocols = [\"TCP\"]", ErrProtocol},
+		{"[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = [\"0\"]\nprotocols = []", ErrEmptyRule},
+		{"[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = []", ErrEmptyRule},
+		{"[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = [\"0\"]\nfrom = []", ErrEmptyRule},
+		{"[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = [\"0-10\"]", ErrPorts},
+		{"[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = [\"70000\"]", ErrPorts},
+		{"[[allow.listen]]\naddress = \"0.0.0.0/33\"\nports = [\"0\"]", ErrCidr},
+		{"[[allow.listen]]\naddress = \"example.com\"\nports = [\"0\"]", ErrCidr},
+		{"[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = [\"0\"]\nfrom = [\"lan\"]", ErrCidr},
+		{"[[allow.listen]]\nports = [\"0\"]", ErrSyntax},                                    // missing address
+		{"[[allow.listen]]\naddress = \"0.0.0.0/0\"", ErrSyntax},                            // missing ports
+		{"[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = [\"0\"]\nport = 1", ErrSyntax}, // unknown key
+		{"[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = [\"0\"]\nprotocols = \"tcp\"", ErrSyntax},
+		{"[[allow.listen]]\naddress = [\"0.0.0.0/0\"]\nports = [\"0\"]", ErrSyntax},
+		{"[allow.listen]\naddress = \"0.0.0.0/0\"\nports = [\"0\"]", ErrSyntax},
+		{"[[allow.udp]]\ncidr = \"224.0.0.251\"\nports = [\"0\"]", ErrPorts}, // "0" is for listening only
+		{"[[allow.udp]]\ncidr = \"224.0.0.251\"\nports = []", ErrEmptyRule},
+		{"[[allow.udp]]\ncidr = \"mdns.local\"\nports = [\"5353\"]", ErrCidr},
+		{"[[allow.udp]]\nports = [\"5353\"]", ErrSyntax},
+		{"[[allow.udp]]\ncidr = \"224.0.0.251\"", ErrSyntax},
+		{"[[allow.udp]]\ncidr = \"224.0.0.251\"\nports = [\"5353\"]\nhosts = []", ErrSyntax},
+		{"[limits]\nmax_listeners = -1", ErrSyntax},
+		{"[limits]\nmax_udp_sockets = \"8\"", ErrSyntax},
 	}
 	for _, tc := range cases {
 		_, err := Parse(tc.text)
@@ -230,5 +257,157 @@ func TestAddressAllowed(t *testing.T) {
 	}
 	if mustParse(t, "").AddressAllowed(ip("192.168.1.20")) {
 		t.Error("empty config allowed an address")
+	}
+}
+
+// Go only so far: the socket extension's rules.
+func TestListenAndUDPRules(t *testing.T) {
+	c := mustParse(t, `
+		[limits]
+		max_listeners = 2
+
+		[[allow.listen]]
+		protocols = ["tcp"]
+		address = "0.0.0.0/0"
+		ports = ["0", "50890"]
+
+		[[allow.listen]]
+		protocols = ["tcp", "udp"]
+		address = "::/0"
+		ports = ["0"]
+		from = ["192.0.2.0/24", "2001:db8::/32"]
+
+		[[allow.listen]]
+		address = "198.51.100.7"
+		ports = ["5000-5009"]
+
+		[[allow.udp]]
+		cidr = "224.0.0.251/32"
+		ports = ["5353"]
+
+		[[allow.udp]]
+		cidr = "ff02::fb"
+		ports = ["5353"]
+	`)
+	if c.Limits.MaxListeners != 2 || c.Limits.MaxUDPSockets != 8 {
+		t.Errorf("limits %+v", c.Limits)
+	}
+	if d := DefaultLimits(); d.MaxListeners != 8 || d.MaxUDPSockets != 8 {
+		t.Errorf("defaults %+v", d)
+	}
+
+	listen := []struct {
+		proto string
+		addr  string
+		port  uint16
+		want  int // matching rules
+	}{
+		{ProtoTCP, "0.0.0.0", 0, 1},
+		{ProtoTCP, "0.0.0.0", 50890, 1},
+		{ProtoTCP, "0.0.0.0", 50891, 0},
+		{ProtoUDP, "0.0.0.0", 0, 0},    // the IPv4 rule is TCP only
+		{ProtoTCP, "::", 0, 1},         // the IPv6 rule
+		{ProtoTCP, "::", 50890, 0},     // not on that port
+		{ProtoUDP, "::", 0, 1},         // both protocols
+		{ProtoTCP, "192.0.2.10", 0, 1}, // a specific address under 0.0.0.0/0
+		{ProtoTCP, "::ffff:192.0.2.10", 50890, 1},
+		{ProtoTCP, "198.51.100.7", 5005, 1}, // protocols default to both
+		{ProtoUDP, "198.51.100.7", 5005, 1},
+		{ProtoUDP, "198.51.100.7", 0, 0},    // no "0" in that rule
+		{ProtoTCP, "198.51.100.8", 5005, 0}, // 0.0.0.0/0 covers the address, not the port
+		{"sctp", "0.0.0.0", 0, 0},
+	}
+	for _, tc := range listen {
+		if got := len(c.ListenRules(tc.proto, netip.MustParseAddr(tc.addr), tc.port)); got != tc.want {
+			t.Errorf("listen %s %s:%d: %d rules, want %d", tc.proto, tc.addr, tc.port, got, tc.want)
+		}
+	}
+	// The unspecified address needs a rule for the whole family.
+	narrow := mustParse(t, "[[allow.listen]]\naddress = \"0.0.0.0/8\"\nports = [\"0\"]")
+	if len(narrow.ListenRules(ProtoTCP, netip.MustParseAddr("0.0.0.0"), 0)) != 0 {
+		t.Error("0.0.0.0/8 covered the unspecified address")
+	}
+
+	v4 := c.ListenRules(ProtoTCP, netip.MustParseAddr("0.0.0.0"), 0)[0]
+	v6 := c.ListenRules(ProtoTCP, netip.MustParseAddr("::"), 0)[0]
+	for addr, want := range map[string][2]bool{ // default "local" set, then the explicit from
+		"192.168.1.20":       {true, false},
+		"10.1.2.3":           {true, false},
+		"172.16.0.9":         {true, false},
+		"100.101.102.103":    {true, false},
+		"169.254.3.4":        {true, false},
+		"127.0.0.1":          {true, false},
+		"fd7a:115c:a1e0::1":  {true, false},
+		"fe80::1%en0":        {true, false},
+		"::1":                {true, false},
+		"192.0.2.7":          {false, true},
+		"::ffff:192.0.2.7":   {false, true},
+		"2001:db8::7":        {false, true},
+		"198.51.100.7":       {false, false},
+		"17.253.144.10":      {false, false},
+		"2a00:1450:4001::64": {false, false},
+	} {
+		a := netip.MustParseAddr(addr)
+		if v4.Lets(a) != want[0] || v6.Lets(a) != want[1] {
+			t.Errorf("from %s: %v %v, want %v", addr, v4.Lets(a), v6.Lets(a), want)
+		}
+	}
+
+	for _, tc := range []struct {
+		addr string
+		port uint16
+		want bool
+	}{
+		{"224.0.0.251", 5353, true},
+		{"224.0.0.251", 53, false},
+		{"224.0.0.252", 5353, false},
+		{"ff02::fb", 5353, true},
+		{"ff02::fb%en0", 5353, true},
+		{"192.0.2.1", 5353, false},
+	} {
+		if got := c.UDPAllowed(netip.MustParseAddr(tc.addr), tc.port); got != tc.want {
+			t.Errorf("udp %s:%d: %v", tc.addr, tc.port, got)
+		}
+	}
+	if !c.UDPGroupAllowed(netip.MustParseAddr("224.0.0.251")) || c.UDPGroupAllowed(netip.MustParseAddr("239.255.255.250")) {
+		t.Error("UDPGroupAllowed")
+	}
+
+	summary := c.Summary()
+	for _, line := range []string{
+		"max_listeners=2 max_udp_sockets=8",
+		"allow listen tcp on 0.0.0.0/0 ports 0, 50890 from local addresses",
+		"allow listen tcp, udp on ::/0 ports 0 from 192.0.2.0/24, 2001:db8::/32",
+		"allow listen tcp, udp on 198.51.100.7/32 ports 5000-5009 from local addresses",
+		"allow udp to 224.0.0.251/32 ports 5353",
+		"allow udp to ff02::fb/128 ports 5353",
+	} {
+		if !strings.Contains(summary, line) {
+			t.Errorf("summary lacks %q:\n%s", line, summary)
+		}
+	}
+	if strings.Contains(summary, "no allow rules") || !c.HasRules() {
+		t.Error("HasRules")
+	}
+
+	// Merge carries them.
+	base := mustParse(t, "")
+	base.Merge(c)
+	if len(base.Listen) != 3 || len(base.UDP) != 2 {
+		t.Errorf("merge: %d listen, %d udp", len(base.Listen), len(base.UDP))
+	}
+}
+
+func TestIsLocalAddress(t *testing.T) {
+	for addr, want := range map[string]bool{
+		"10.0.0.1": true, "172.31.255.255": true, "192.168.0.1": true, "100.64.0.1": true,
+		"100.127.255.255": true, "169.254.1.1": true, "127.0.0.1": true, "::1": true,
+		"fc00::1": true, "fd7a:115c:a1e0::1": true, "fe80::1": true, "::ffff:192.168.0.1": true,
+		"100.128.0.1": false, "172.32.0.1": false, "192.0.2.1": false, "8.8.8.8": false,
+		"2001:db8::1": false, "224.0.0.251": false, "ff02::fb": false, "0.0.0.0": false,
+	} {
+		if got := IsLocalAddress(netip.MustParseAddr(addr)); got != want {
+			t.Errorf("%s: %v", addr, got)
+		}
 	}
 }

@@ -1,5 +1,5 @@
 // Package mdns finds Apple devices on the LAN with a one-shot mDNS browse,
-// for GET /api/peers when the relay dials the LAN directly.
+// for GET /api/peers with --lan.
 //
 // It sends legacy unicast queries (RFC 6762 section 6.7): from an ephemeral
 // port, so responders answer straight back to it and nothing has to listen
@@ -20,6 +20,8 @@ import (
 
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.org/x/net/ipv4"
+
+	"github.com/sideinstall/WISPProxy/netif"
 )
 
 // The DNS-SD services browsed for.
@@ -87,14 +89,15 @@ func (b *Browser) Devices(ctx context.Context) ([]Device, error) {
 	return slices.Clone(b.devices), b.err
 }
 
-// Browse asks for the services out of every up, multicast-capable interface
-// with a private IPv4 address and collects answers for wait; it gives up
+// Browse asks for the services out of every LAN interface (up,
+// multicast-capable, not a tunnel or virtual, with a private IPv4 address;
+// see netif.List) and collects answers for wait; it gives up
 // with ctx's error if ctx ends first. It returns devices with private or
 // carrier-grade NAT IPv4 addresses, one per address.
 func Browse(ctx context.Context, wait time.Duration) ([]Device, error) {
 	lans := lanInterfaces()
 	if len(lans) == 0 {
-		return nil, errors.New("no up, multicast-capable network interface with a private IPv4 address")
+		return nil, errors.New("no LAN interface (up, multicast-capable, not a tunnel or virtual, with a private IPv4 address)")
 	}
 	id := uint16(rand.Uint32())
 	end := time.Now().Add(wait)
@@ -179,27 +182,22 @@ type lanInterface struct {
 	addr netip.Addr
 }
 
+// lanInterfaces lists the host's LAN interfaces (netif's rule) with the
+// private IPv4 address each one's queries go out from.
 func lanInterfaces() []lanInterface {
-	ifaces, err := net.Interfaces()
+	lans, err := netif.LAN()
 	if err != nil {
 		return nil
 	}
 	var out []lanInterface
-	for _, ifi := range ifaces {
-		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagMulticast == 0 || ifi.Flags&net.FlagLoopback != 0 {
-			continue
-		}
-		addrs, err := ifi.Addrs()
+	for _, lan := range lans {
+		ifi, err := net.InterfaceByIndex(lan.Index)
 		if err != nil {
 			continue
 		}
-		for _, a := range addrs {
-			ipnet, ok := a.(*net.IPNet)
-			if !ok {
-				continue
-			}
-			if ip, ok := netip.AddrFromSlice(ipnet.IP); ok && ip.Unmap().Is4() && ip.Unmap().IsPrivate() {
-				out = append(out, lanInterface{ifi: ifi, addr: ip.Unmap()})
+		for _, ip := range lan.IPv4() {
+			if ip.IsPrivate() {
+				out = append(out, lanInterface{ifi: *ifi, addr: ip})
 				break
 			}
 		}

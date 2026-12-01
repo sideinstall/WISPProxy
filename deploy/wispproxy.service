@@ -22,6 +22,11 @@ ExecStart=/usr/local/bin/wispproxy --config /etc/wispproxy/wispproxy.toml --acme
 # As its own tailnet node (first start: TS_AUTHKEY in /etc/wispproxy/env, or
 # open the login URL from the journal):
 #ExecStart=/usr/local/bin/wispproxy --config /etc/wispproxy/wispproxy.toml --tailnet --hostname wisp --state-dir /var/lib/wispproxy/tsnet
+# As a tailnet node on the iPhone's Wi-Fi, also listing the LAN's devices:
+#ExecStart=/usr/local/bin/wispproxy --config /etc/wispproxy/wispproxy.toml --tailnet --hostname wisp --lan --state-dir /var/lib/wispproxy/tsnet
+# On the iPhone's Wi-Fi without a certificate: the WebRTC entry (its link and
+# QR code are in the journal; the link holds a password):
+#ExecStart=/usr/local/bin/wispproxy --config /etc/wispproxy/wispproxy.toml --lan --rtc :8791 --rtc-state /var/lib/wispproxy/rtc.json
 
 # Optional: TS_AUTHKEY=tskey-auth-..., TS_NO_LOGS_NO_SUPPORT=true
 EnvironmentFile=-/etc/wispproxy/env

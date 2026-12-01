@@ -30,6 +30,15 @@ impl PortRange {
         Ok(PortRange { first, last })
     }
 
+    /// Like [`PortRange::parse`], and also `"0"`: the system picks the port
+    /// (allow.listen rules). No other range includes 0.
+    pub fn parse_listen(text: &str) -> Result<PortRange, ConfigError> {
+        if text.trim().parse::<u16>() == Ok(0) {
+            return Ok(PortRange { first: 0, last: 0 });
+        }
+        PortRange::parse(text)
+    }
+
     pub fn contains(&self, port: u16) -> bool {
         (self.first..=self.last).contains(&port)
     }
@@ -71,6 +80,15 @@ impl Cidr {
     pub fn contains(&self, ip: IpAddr) -> bool {
         let ip = ip.to_canonical();
         ip.is_ipv4() == self.network.is_ipv4() && mask(ip, self.prefix) == self.network
+    }
+
+    /// The prefix length.
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
+    pub fn is_ipv4(&self) -> bool {
+        self.network.is_ipv4()
     }
 }
 
@@ -191,6 +209,23 @@ pub fn is_public_address(ip: IpAddr) -> bool {
     }
 }
 
+/// Whether an address is "local": private (RFC 1918, ULA fc00::/7, which
+/// holds the tailnet's IPv6 range), link-local, carrier-grade NAT
+/// (100.64.0.0/10, also the tailnet's IPv4 range) or loopback. The default
+/// `from` of allow.listen rules.
+pub fn is_local_address(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private() || v4.is_link_local() || v4.is_loopback() || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || v6.is_loopback()
+        }
+    }
+}
+
 fn public_v4(ip: Ipv4Addr) -> bool {
     let o = ip.octets();
     !(o[0] == 0
@@ -228,6 +263,26 @@ mod tests {
         assert_eq!(PortRange::parse(" 49152 - 65535 ").unwrap().to_string(), "49152-65535");
         for bad in ["", "0", "65536", "10-", "-10", "b", "9-1"] {
             assert!(PortRange::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn listen_ports() {
+        assert_eq!(PortRange::parse_listen("0").unwrap(), PortRange { first: 0, last: 0 });
+        assert_eq!(PortRange::parse_listen("0").unwrap().to_string(), "0");
+        assert_eq!(PortRange::parse_listen("50890").unwrap(), PortRange { first: 50890, last: 50890 });
+        for bad in ["", "0-10", "65536", "x"] {
+            assert!(PortRange::parse_listen(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn local_addresses() {
+        for a in ["10.0.0.1", "172.31.255.255", "192.168.0.1", "100.64.0.1", "169.254.1.1", "127.0.0.1", "::1", "fc00::1", "fd7a:115c:a1e0::1", "fe80::1", "::ffff:192.168.0.1"] {
+            assert!(is_local_address(a.parse().unwrap()), "{a}");
+        }
+        for a in ["100.128.0.1", "172.32.0.1", "192.0.2.1", "8.8.8.8", "2001:db8::1", "224.0.0.251", "ff02::fb", "0.0.0.0"] {
+            assert!(!is_local_address(a.parse().unwrap()), "{a}");
         }
     }
 

@@ -15,7 +15,7 @@ use std::net::IpAddr;
 
 use serde::Deserialize;
 
-pub use rules::{Cidr, HostPattern, PortRange, is_public_address};
+pub use rules::{Cidr, HostPattern, PortRange, is_local_address, is_public_address};
 pub use templates::{Template, template, templates};
 
 /// A loaded and checked config, with its templates expanded.
@@ -28,6 +28,12 @@ pub struct Config {
     pub tailnet: Vec<TailnetRule>,
     /// Destinations on the internet, dialed with the platform's own TCP.
     pub internet: Vec<InternetRule>,
+    /// TCP listeners and UDP sockets pages may open on this host (the socket
+    /// extension), and who may connect or send to them.
+    pub listen: Vec<ListenRule>,
+    /// Where pages' UDP sockets may send, and which multicast groups they
+    /// may join.
+    pub udp: Vec<UdpRule>,
     /// Templates this config pulled in, in order.
     pub templates: Vec<String>,
 }
@@ -38,11 +44,21 @@ pub struct Limits {
     pub max_streams: u32,
     pub max_new_streams_per_second: u32,
     pub connect_timeout_ms: u32,
+    /// The socket extension's TCP listeners per session; they count as streams too.
+    pub max_listeners: u32,
+    /// The socket extension's UDP sockets per session; they count as streams too.
+    pub max_udp_sockets: u32,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_streams: 256, max_new_streams_per_second: 500, connect_timeout_ms: 2000 }
+        Limits {
+            max_streams: 256,
+            max_new_streams_per_second: 500,
+            connect_timeout_ms: 2000,
+            max_listeners: 8,
+            max_udp_sockets: 8,
+        }
     }
 }
 
@@ -58,6 +74,38 @@ pub struct InternetRule {
     pub ports: Vec<PortRange>,
 }
 
+/// TCP listeners or UDP sockets pages may open on this host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListenRule {
+    pub tcp: bool,
+    pub udp: bool,
+    /// Local addresses that may be bound. The unspecified address of a
+    /// family is covered only by that family's whole space (0.0.0.0/0, ::/0).
+    pub address: Cidr,
+    /// Local ports; `"0"` (0-0) lets the system pick one.
+    pub ports: Vec<PortRange>,
+    /// Who may connect in or send in; `None`: local addresses only
+    /// ([`is_local_address`]).
+    pub from: Option<Vec<Cidr>>,
+}
+
+impl ListenRule {
+    /// Whether `remote` may connect in or send datagrams in.
+    pub fn lets(&self, remote: IpAddr) -> bool {
+        match &self.from {
+            None => is_local_address(remote),
+            Some(list) => list.iter().any(|c| c.contains(remote)),
+        }
+    }
+}
+
+/// Where pages' UDP sockets may send, and which multicast groups they may join.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UdpRule {
+    pub cidr: Cidr,
+    pub ports: Vec<PortRange>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
     /// Not valid TOML, or an unknown or mistyped key.
@@ -70,6 +118,8 @@ pub enum ConfigError {
     Ports(String),
     Host { pattern: String, reason: &'static str },
     EmptyRule { section: &'static str, field: &'static str },
+    /// An allow.listen protocol other than tcp or udp.
+    Protocol(String),
 }
 
 impl fmt::Display for ConfigError {
@@ -94,6 +144,7 @@ impl fmt::Display for ConfigError {
             ConfigError::EmptyRule { section, field } => {
                 write!(f, "an allow.{section} rule has an empty `{field}` list")
             }
+            ConfigError::Protocol(s) => write!(f, "`{s}` isn't a protocol: use tcp or udp"),
         }
     }
 }
@@ -129,6 +180,10 @@ pub(crate) struct RawAllow {
     tailnet: Vec<RawTailnetRule>,
     #[serde(default)]
     internet: Vec<RawInternetRule>,
+    #[serde(default)]
+    listen: Vec<RawListenRule>,
+    #[serde(default)]
+    udp: Vec<RawUdpRule>,
 }
 
 #[derive(Deserialize)]
@@ -142,6 +197,24 @@ struct RawTailnetRule {
 #[serde(deny_unknown_fields)]
 struct RawInternetRule {
     hosts: Vec<String>,
+    ports: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawListenRule {
+    #[serde(default)]
+    protocols: Option<Vec<String>>,
+    address: String,
+    ports: Vec<String>,
+    #[serde(default)]
+    from: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawUdpRule {
+    cidr: String,
     ports: Vec<String>,
 }
 
@@ -204,6 +277,38 @@ impl Config {
                 ports: parse_ports(&rule.ports, "internet")?,
             });
         }
+        for rule in allow.listen {
+            let (mut tcp, mut udp) = (true, true);
+            if let Some(protocols) = &rule.protocols {
+                if protocols.is_empty() {
+                    return Err(ConfigError::EmptyRule { section: "listen", field: "protocols" });
+                }
+                (tcp, udp) = (false, false);
+                for p in protocols {
+                    match p.as_str() {
+                        "tcp" => tcp = true,
+                        "udp" => udp = true,
+                        _ => return Err(ConfigError::Protocol(p.clone())),
+                    }
+                }
+            }
+            let address = Cidr::parse(&rule.address)?;
+            if rule.ports.is_empty() {
+                return Err(ConfigError::EmptyRule { section: "listen", field: "ports" });
+            }
+            let ports = rule.ports.iter().map(|p| PortRange::parse_listen(p)).collect::<Result<_, _>>()?;
+            let from = match &rule.from {
+                None => None,
+                Some(list) if list.is_empty() => {
+                    return Err(ConfigError::EmptyRule { section: "listen", field: "from" });
+                }
+                Some(list) => Some(list.iter().map(|c| Cidr::parse(c)).collect::<Result<_, _>>()?),
+            };
+            self.listen.push(ListenRule { tcp, udp, address, ports, from });
+        }
+        for rule in allow.udp {
+            self.udp.push(UdpRule { cidr: Cidr::parse(&rule.cidr)?, ports: parse_ports(&rule.ports, "udp")? });
+        }
         Ok(())
     }
 
@@ -223,6 +328,41 @@ impl Config {
     /// could dial it at all. The relay's GET /api/peers lists only these.
     pub fn address_allowed(&self, ip: IpAddr) -> bool {
         self.tailnet.iter().any(|r| r.cidr.contains(ip) && !r.ports.is_empty())
+    }
+
+    /// The allow.listen rules that let a page bind `addr` and `port` (0: the
+    /// system picks) for `protocol` ("tcp" or "udp"); empty if none does. The
+    /// unspecified address of a family is covered only by a rule for that
+    /// family's whole space (0.0.0.0/0, ::/0).
+    pub fn listen_rules(&self, protocol: &str, addr: IpAddr, port: u16) -> Vec<&ListenRule> {
+        let addr = addr.to_canonical();
+        self.listen
+            .iter()
+            .filter(|r| match protocol {
+                "tcp" => r.tcp,
+                "udp" => r.udp,
+                _ => false,
+            })
+            .filter(|r| {
+                if addr.is_unspecified() {
+                    r.address.prefix() == 0 && r.address.is_ipv4() == addr.is_ipv4()
+                } else {
+                    r.address.contains(addr)
+                }
+            })
+            .filter(|r| r.ports.iter().any(|p| p.contains(port)))
+            .collect()
+    }
+
+    /// Whether a page's UDP socket may send a datagram to this address and port.
+    pub fn udp_allowed(&self, ip: IpAddr, port: u16) -> bool {
+        self.udp.iter().any(|r| r.cidr.contains(ip) && r.ports.iter().any(|p| p.contains(port)))
+    }
+
+    /// Whether a page's UDP socket may join this multicast group: some
+    /// allow.udp rule covers it, on any port.
+    pub fn udp_group_allowed(&self, group: IpAddr) -> bool {
+        self.udp.iter().any(|r| r.cidr.contains(group) && !r.ports.is_empty())
     }
 
     /// Whether the relay may dial this internet host name. IP literals are
@@ -343,6 +483,20 @@ mod tests {
             ("[[allow.internet]]\nhosts = [\"1.2.3.4\"]\nports = [\"443\"]", "host"),
             ("[[allow.internet]]\nhosts = []\nports = [\"443\"]", "empty"),
             ("templates = [\"no-such-template\"]", "template"),
+            ("[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = [\"0\"]\nprotocols = [\"sctp\"]", "protocol"),
+            ("[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = [\"0\"]\nprotocols = [\"TCP\"]", "protocol"),
+            ("[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = [\"0\"]\nprotocols = []", "empty"),
+            ("[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = []", "empty"),
+            ("[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = [\"0\"]\nfrom = []", "empty"),
+            ("[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = [\"0-10\"]", "ports"),
+            ("[[allow.listen]]\naddress = \"0.0.0.0/33\"\nports = [\"0\"]", "cidr"),
+            ("[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = [\"0\"]\nfrom = [\"lan\"]", "cidr"),
+            ("[[allow.listen]]\nports = [\"0\"]", "syntax"),
+            ("[[allow.listen]]\naddress = \"0.0.0.0/0\"\nports = [\"0\"]\nport = 1", "syntax"),
+            ("[[allow.udp]]\ncidr = \"224.0.0.251\"\nports = [\"0\"]", "ports"),
+            ("[[allow.udp]]\ncidr = \"224.0.0.251\"\nports = []", "empty"),
+            ("[[allow.udp]]\ncidr = \"224.0.0.251\"", "syntax"),
+            ("[limits]\nmax_listeners = -1", "syntax"),
         ];
         for (text, kind) in cases {
             let err = Config::from_toml(text).expect_err(text);
@@ -354,10 +508,66 @@ mod tests {
                 ConfigError::Host { .. } => kind == "host",
                 ConfigError::EmptyRule { .. } => kind == "empty",
                 ConfigError::UnknownTemplate { .. } => kind == "template",
+                ConfigError::Protocol(_) => kind == "protocol",
                 ConfigError::BrokenTemplate { .. } => false,
             };
             assert!(matches, "{text:?} gave {err}");
         }
+    }
+
+    #[test]
+    fn listen_and_udp_rules() {
+        let config = Config::from_toml(
+            r#"
+            [limits]
+            max_listeners = 2
+
+            [[allow.listen]]
+            protocols = ["tcp"]
+            address = "0.0.0.0/0"
+            ports = ["0", "50890"]
+
+            [[allow.listen]]
+            protocols = ["tcp", "udp"]
+            address = "::/0"
+            ports = ["0"]
+            from = ["192.0.2.0/24", "2001:db8::/32"]
+
+            [[allow.listen]]
+            address = "198.51.100.7"
+            ports = ["5000-5009"]
+
+            [[allow.udp]]
+            cidr = "224.0.0.251/32"
+            ports = ["5353"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!((config.limits.max_listeners, config.limits.max_udp_sockets), (2, 8));
+        let n = |p: &str, a: &str, port| config.listen_rules(p, ip(a), port).len();
+        assert_eq!(n("tcp", "0.0.0.0", 0), 1);
+        assert_eq!(n("tcp", "0.0.0.0", 50890), 1);
+        assert_eq!(n("tcp", "0.0.0.0", 50891), 0);
+        assert_eq!(n("udp", "0.0.0.0", 0), 0);
+        assert_eq!(n("tcp", "::", 0), 1);
+        assert_eq!(n("udp", "::", 0), 1);
+        assert_eq!(n("tcp", "::ffff:192.0.2.10", 50890), 1);
+        assert_eq!(n("udp", "198.51.100.7", 5005), 1);
+        assert_eq!(n("udp", "198.51.100.7", 0), 0);
+        assert_eq!(n("tcp", "198.51.100.8", 5005), 0);
+        assert_eq!(n("sctp", "0.0.0.0", 0), 0);
+        let narrow = Config::from_toml("[[allow.listen]]\naddress = \"0.0.0.0/8\"\nports = [\"0\"]").unwrap();
+        assert!(narrow.listen_rules("tcp", ip("0.0.0.0"), 0).is_empty());
+
+        let v4 = config.listen_rules("tcp", ip("0.0.0.0"), 0)[0];
+        let v6 = config.listen_rules("tcp", ip("::"), 0)[0];
+        assert!(v4.lets(ip("192.168.1.20")) && v4.lets(ip("fe80::1")) && !v4.lets(ip("192.0.2.7")));
+        assert!(v6.lets(ip("192.0.2.7")) && v6.lets(ip("2001:db8::7")) && !v6.lets(ip("192.168.1.20")));
+
+        assert!(config.udp_allowed(ip("224.0.0.251"), 5353));
+        assert!(!config.udp_allowed(ip("224.0.0.251"), 53));
+        assert!(config.udp_group_allowed(ip("224.0.0.251")));
+        assert!(!config.udp_group_allowed(ip("239.255.255.250")));
     }
 
     #[test]
@@ -407,6 +617,27 @@ mod tests {
         assert!(!config.internet_allowed("servers.sidestore.io", 443));
         assert!(!config.internet_allowed("www.apple.com", 443));
         assert!(!config.internet_allowed("example.com", 443));
+
+        // Pairing on the LAN: a TCP listener, an IPv4 UDP socket, the mDNS groups.
+        for (proto, addr, port, want) in [
+            ("tcp", "0.0.0.0", 0, true),
+            ("tcp", "0.0.0.0", 50890, true),
+            ("tcp", "::", 0, true),
+            ("tcp", "::", 50890, true),
+            ("tcp", "0.0.0.0", 50891, false),
+            ("udp", "0.0.0.0", 0, true),
+            ("udp", "0.0.0.0", 5353, false),
+            ("udp", "::", 0, false),
+        ] {
+            let rules = config.listen_rules(proto, ip(addr), port);
+            assert_eq!(!rules.is_empty(), want, "{proto} {addr}:{port}");
+            for r in rules {
+                assert!(r.lets(ip("192.168.1.23")) && !r.lets(ip("17.253.144.10")));
+            }
+        }
+        assert!(config.udp_allowed(ip("224.0.0.251"), 5353));
+        assert!(!config.udp_allowed(ip("ff02::fb"), 5353));
+        assert!(!config.udp_allowed(ip("239.255.255.250"), 1900));
     }
 
     #[cfg(not(feature = "template-sideinstall"))]

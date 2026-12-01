@@ -8,7 +8,9 @@
 
 # Built-in rules for Sideinstall Web: the iPhone's pairing and tunnel ports on
 # Tailscale addresses, Apple's sign-in and developer hosts, Apple's ADI
-# library download, and SideStore's anisette servers. See them with
+# library download, SideStore's anisette servers, and pairing on this host's
+# LAN (a TCP listener on port 50890 or one the system picks, and mDNS
+# announcements, from local addresses only). See them with
 # `wispproxy --show-template sideinstall`. Rules only add up; to narrow them,
 # drop this line and copy the rules you want below.
 templates = ["sideinstall"]
@@ -16,15 +18,20 @@ templates = ["sideinstall"]
 [access]
 # The pages that may use this proxy (scheme://host[:port], compared with the
 # WebSocket's Origin header). Browsers can't fake it; other programs can, so
-# the allow rules below are what really limits use of the proxy.
+# the allow rules below are what really limits use of the proxy. Pages that
+# come in over the WebRTC entry (--rtc) have no Origin: the link's password
+# lets them in.
 allowed_origins = ["https://sideinstall.github.io"]
 
 [limits]
 max_streams = 256                 # open streams per WebSocket (0: no limit)
 max_new_streams_per_second = 500  # per WebSocket (0: no limit)
 connect_timeout_ms = 2000
+max_listeners = 8                 # socket extension: TCP listeners per WebSocket (0: no limit)
+max_udp_sockets = 8               # socket extension: UDP sockets per WebSocket (0: no limit)
 
-# An iPhone on this host's LAN (when the proxy isn't a tailnet node itself):
+# An iPhone on this host's LAN, dialed from this host (or, with --exit-node,
+# from the exit node's network):
 # [[allow.tailnet]]
 # cidr = "192.168.1.0/24"
 # ports = ["49152-65535"]
@@ -33,3 +40,17 @@ connect_timeout_ms = 2000
 # [[allow.internet]]
 # hosts = ["anisette.example.net"]
 # ports = ["443"]
+
+# The socket extension: what pages may listen on or bind on this host, and
+# who may connect or send in (`from`; without it, local addresses only):
+# [[allow.listen]]
+# protocols = ["tcp"]
+# address = "0.0.0.0/0"
+# ports = ["0", "8000-8009"]
+# from = ["192.168.1.0/24"]
+
+# Where their UDP sockets may send, and which multicast groups they may join
+# (addresses only):
+# [[allow.udp]]
+# cidr = "239.255.255.250/32"
+# ports = ["1900"]

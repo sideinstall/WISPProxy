@@ -17,15 +17,18 @@ import (
 
 // dial applies the config to a CONNECT and opens the TCP connection. On
 // failure it returns a nil conn, the Wisp close reason and a detail for logs.
+// remote names the client in logs.
 //
-//   - An IP address must match an allow.tailnet rule (CIDR and port). It is
-//     dialed with Options.DialTailnet: through the relay's tailnet node in
-//     --tailnet mode, directly otherwise.
+//   - An IP address must match an allow.tailnet rule (CIDR and port).
 //   - A host name must match an allow.internet rule. It is resolved here and
 //     only public addresses are dialed (config.IsPublicAddress), so a name
 //     can't lead back into a private network (DNS rebinding).
 //   - IP addresses are never matched against internet rules.
-func (s *Server) dial(ctx context.Context, c wisp.Connect) (net.Conn, byte, string) {
+//
+// Where an allowed destination is dialed is routing.path's decision: through
+// the relay's tailnet node if the tailnet owns it, otherwise out of the exit
+// (the host itself, or a Tailscale exit node).
+func (s *Server) dial(ctx context.Context, c wisp.Connect, remote string) (net.Conn, byte, string) {
 	switch c.StreamType {
 	case wisp.StreamTCP:
 	case wisp.StreamUDP:
@@ -50,8 +53,14 @@ func (s *Server) dial(ctx context.Context, c wisp.Connect) (net.Conn, byte, stri
 		if addr.Zone() != "" || !s.cfg.TailnetAllowed(addr, c.Port) {
 			return nil, wisp.ReasonBlocked, "no allow.tailnet rule covers this address and port"
 		}
-		target := netip.AddrPortFrom(addr.Unmap(), c.Port).String()
-		conn, err := s.opts.DialTailnet(ctx, "tcp", target)
+		addr = addr.Unmap()
+		path := s.routing().path(addr, false)
+		if path == PathExitNode {
+			if detail := s.exitNodeProblem(ctx, c, remote); detail != "" {
+				return nil, wisp.ReasonUnreachable, detail
+			}
+		}
+		conn, err := s.dialPath(ctx, path, netip.AddrPortFrom(addr, c.Port).String())
 		if err != nil {
 			return nil, reasonFor(err), err.Error()
 		}
@@ -75,10 +84,17 @@ func (s *Server) dial(ctx context.Context, c wisp.Connect) (net.Conn, byte, stri
 	if len(public) == 0 {
 		return nil, wisp.ReasonBlocked, fmt.Sprintf("%s resolves only to non-public addresses %v", name, addrs)
 	}
+	// Host names always go out of the exit.
+	path := s.routing().path(public[0], true)
+	if path == PathExitNode {
+		if detail := s.exitNodeProblem(ctx, c, remote); detail != "" {
+			return nil, wisp.ReasonUnreachable, detail
+		}
+	}
 	// Tried in the resolver's order; the connect timeout covers them all.
 	var lastErr error
 	for _, a := range public {
-		conn, err := s.opts.DialInternet(ctx, "tcp", netip.AddrPortFrom(a, c.Port).String())
+		conn, err := s.dialPath(ctx, path, netip.AddrPortFrom(a, c.Port).String())
 		if err == nil {
 			return conn, 0, ""
 		}
@@ -88,6 +104,35 @@ func (s *Server) dial(ctx context.Context, c wisp.Connect) (net.Conn, byte, stri
 		}
 	}
 	return nil, reasonFor(lastErr), lastErr.Error()
+}
+
+// routing is the current routing decision's input.
+func (s *Server) routing() routing {
+	r := routing{tailnet: s.tailnetDial, exitNode: s.tailnetDial && s.opts.ExitNode != nil}
+	if r.tailnet && s.opts.TailnetRoutes != nil {
+		r.subnets = s.opts.TailnetRoutes()
+	}
+	return r
+}
+
+func (s *Server) dialPath(ctx context.Context, path Path, target string) (net.Conn, error) {
+	switch path {
+	case PathTailnet, PathExitNode:
+		return s.opts.DialTailnet(ctx, "tcp", target)
+	}
+	return s.opts.DialInternet(ctx, "tcp", target)
+}
+
+// exitNodeProblem checks the Tailscale exit node before dialing through it:
+// if it can't carry the connection, it logs why and returns it. Dialing
+// anyway could leave from the host itself (tsnet dials what it has no route
+// for directly), which an exit node must never do silently.
+func (s *Server) exitNodeProblem(ctx context.Context, c wisp.Connect, remote string) string {
+	if _, err := s.opts.ExitNode(ctx); err != nil {
+		s.logf("refused %s from %s: %v", targetString(c), remote, err)
+		return err.Error()
+	}
+	return ""
 }
 
 // reasonFor maps a dial or resolve error to a Wisp close reason.

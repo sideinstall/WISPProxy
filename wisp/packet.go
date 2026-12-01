@@ -3,7 +3,8 @@
 // multiplexed over one WebSocket, one packet per binary message.
 //
 // Every packet is a type byte, a little-endian uint32 stream ID and a payload
-// that fills the rest of the message.
+// that fills the rest of the message. sockets.go adds the socket extension's
+// stream and packet types (docs/sockets.md).
 package wisp
 
 import (
