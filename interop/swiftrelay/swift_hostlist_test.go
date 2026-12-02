@@ -30,7 +30,8 @@ func swiftInternetRules(t *testing.T) []internetRule {
 	if err != nil {
 		t.Fatal(err)
 	}
-	text := string(src)
+	// A Windows checkout may have CRLF line ends.
+	text := strings.ReplaceAll(string(src), "\r\n", "\n")
 	_, rest, ok := strings.Cut(text, "// BEGIN allow.internet\n")
 	if !ok {
 		t.Fatal("no // BEGIN allow.internet line in the Swift relay")
