@@ -3,6 +3,7 @@ package rtc_test
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -19,27 +20,67 @@ import (
 	"github.com/pion/webrtc/v4"
 
 	"github.com/sideinstall/WISPProxy/config"
+	"github.com/sideinstall/WISPProxy/netif"
 	"github.com/sideinstall/WISPProxy/rtc"
 	"github.com/sideinstall/WISPProxy/server"
 	"github.com/sideinstall/WISPProxy/wisp"
 )
 
-// testLogf logs through t until the test ends.
-func testLogf(t *testing.T) func(string, ...any) {
-	var mu sync.Mutex
-	done := false
+// logLines logs through t until the test ends, and keeps the lines.
+type logLines struct {
+	t     *testing.T
+	mu    sync.Mutex
+	done  bool
+	lines []string
+}
+
+func newLogLines(t *testing.T) *logLines {
+	l := &logLines{t: t}
 	t.Cleanup(func() {
-		mu.Lock()
-		done = true
-		mu.Unlock()
+		l.mu.Lock()
+		l.done = true
+		l.mu.Unlock()
 	})
-	return func(format string, args ...any) {
-		mu.Lock()
-		defer mu.Unlock()
-		if !done {
-			t.Logf(format, args...)
+	return l
+}
+
+func (l *logLines) logf(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+	if !l.done {
+		l.t.Logf(format, args...)
+	}
+}
+
+// has reports whether a line logged so far contains text.
+func (l *logLines) has(text string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, line := range l.lines {
+		if strings.Contains(line, text) {
+			return true
 		}
 	}
+	return false
+}
+
+// wait waits up to d for a line containing text.
+func (l *logLines) wait(text string, d time.Duration) bool {
+	for end := time.Now().Add(d); ; time.Sleep(20 * time.Millisecond) {
+		if l.has(text) {
+			return true
+		}
+		if time.Now().After(end) {
+			return false
+		}
+	}
+}
+
+func (l *logLines) all() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return strings.Join(l.lines, "\n")
 }
 
 func echoServer(t *testing.T) int {
@@ -65,27 +106,37 @@ func echoServer(t *testing.T) int {
 
 type entry struct {
 	state *rtc.State
-	addr  netip.AddrPort
+	addr  netip.AddrPort // the first address's socket
 	srv   *server.Server
+	socks *rtc.Sockets
 	echo  int
+	logs  *logLines
 }
 
 // startEntry runs a relay whose config allows a local TCP echo server, and
-// its WebRTC entry on a loopback UDP socket.
+// its WebRTC entry on a socket on 127.0.0.1.
 func startEntry(t *testing.T, from []netip.Prefix) *entry {
 	t.Helper()
-	e := &entry{echo: echoServer(t)}
+	return startEntryOn(t, from, []netip.Addr{netip.MustParseAddr("127.0.0.1")}, server.SocketHooks{})
+}
+
+// startEntryOn runs the entry with a socket on each address, all on one
+// port the system picks, and the relay's socket extension with hooks.
+func startEntryOn(t *testing.T, from []netip.Prefix, addrs []netip.Addr, hooks server.SocketHooks) *entry {
+	t.Helper()
+	return startEntryWith(t, from, addrs, hooks, nil)
+}
+
+// startEntryWith is startEntryOn with wrap between each socket and the
+// network, if not nil.
+func startEntryWith(t *testing.T, from []netip.Prefix, addrs []netip.Addr, hooks server.SocketHooks, wrap func(net.PacketConn) net.PacketConn) *entry {
+	t.Helper()
+	e := &entry{echo: echoServer(t), logs: newLogLines(t)}
 	cfg, err := config.Parse(fmt.Sprintf("[[allow.tailnet]]\ncidr = \"127.0.0.1\"\nports = [\"%d\"]", e.echo))
 	if err != nil {
 		t.Fatal(err)
 	}
-	logf := testLogf(t)
-	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.addr = pc.LocalAddr().(*net.UDPAddr).AddrPort()
-	e.srv = server.New(server.Options{Config: cfg, Logf: logf, RTC: &server.RTCInfo{Port: int(e.addr.Port())}})
+	logf := e.logs.logf
 	if e.state, err = rtc.NewState(); err != nil {
 		t.Fatal(err)
 	}
@@ -96,11 +147,19 @@ func startEntry(t *testing.T, from []netip.Prefix) *entry {
 		Logf:    logf,
 		Verbose: true,
 	})
-	go r.Serve(pc)
+	e.socks = r.Sockets(0)
 	t.Cleanup(func() {
 		r.Close()
-		pc.Close()
+		e.socks.Close()
 	})
+	if wrap != nil {
+		e.socks.SetWrap(wrap)
+	}
+	if failed := e.socks.Update(addrs); len(failed) > 0 {
+		t.Fatalf("binding: %v", failed[0])
+	}
+	e.addr = netip.AddrPortFrom(addrs[0], uint16(e.socks.Port()))
+	e.srv = server.New(server.Options{Config: cfg, Logf: logf, RTC: &server.RTCInfo{Port: e.socks.Port()}, Sockets: hooks})
 	return e
 }
 
@@ -116,7 +175,7 @@ func parseLink(t *testing.T, link string) offer {
 	t.Helper()
 	_, hash, _ := strings.Cut(link, "#")
 	_, query, ok := strings.Cut(hash, "?")
-	if !ok || !strings.HasPrefix(hash, "/settings?") {
+	if !ok || !strings.HasPrefix(hash, "/settings?") && !strings.HasPrefix(hash, "/devices?pair&") {
 		t.Fatalf("link %s", link)
 	}
 	params, err := url.ParseQuery(query)
@@ -176,20 +235,38 @@ func offerSDP(o offer, session int64) string {
 // page is a browser's side, played by pion/webrtc: it answers the offer
 // and opens the negotiated channel, as openHelperChannel does.
 type page struct {
-	t    *testing.T
-	pc   *webrtc.PeerConnection
-	dc   *webrtc.DataChannel
-	msgs chan []byte
+	t      *testing.T
+	pc     *webrtc.PeerConnection
+	dc     *webrtc.DataChannel
+	msgs   chan []byte
+	opened chan struct{}
 }
 
 func openPage(t *testing.T, link string) *page {
 	t.Helper()
+	p := startPage(t, link, nil)
+	select {
+	case <-p.opened:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("no channel in 20 s (ICE %s, connection %s)", p.pc.ICEConnectionState(), p.pc.ConnectionState())
+	}
+	return p
+}
+
+// startPage answers the offer in link and starts checking, without waiting
+// for the channel; tweak, if not nil, changes the page's settings first.
+func startPage(t *testing.T, link string, tweak func(*webrtc.SettingEngine)) *page {
+	t.Helper()
 	o := parseLink(t, link)
 	var se webrtc.SettingEngine
 	se.SetIncludeLoopbackCandidate(true)
-	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeUDP6})
 	se.SetICEMulticastDNSMode(ice.MulticastDNSModeDisabled)
-	se.SetInterfaceFilter(func(name string) bool { return strings.HasPrefix(name, "lo") })
+	// lo, lo0, and Windows' "Loopback Pseudo-Interface 1".
+	se.SetInterfaceFilter(func(name string) bool { return strings.HasPrefix(strings.ToLower(name), "lo") })
+	if tweak != nil {
+		tweak(&se)
+	}
 	pc, err := webrtc.NewAPI(webrtc.WithSettingEngine(se)).NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		t.Fatal(err)
@@ -200,9 +277,8 @@ func openPage(t *testing.T, link string) *page {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &page{t: t, pc: pc, dc: dc, msgs: make(chan []byte, 1024)}
-	opened := make(chan struct{})
-	dc.OnOpen(func() { close(opened) })
+	p := &page{t: t, pc: pc, dc: dc, msgs: make(chan []byte, 1024), opened: make(chan struct{})}
+	dc.OnOpen(func() { close(p.opened) })
 	dc.OnMessage(func(m webrtc.DataChannelMessage) { p.msgs <- m.Data })
 	if err := pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: offerSDP(o, time.Now().UnixMilli())}); err != nil {
 		t.Fatal(err)
@@ -213,11 +289,6 @@ func openPage(t *testing.T, link string) *page {
 	}
 	if err := pc.SetLocalDescription(answer); err != nil {
 		t.Fatal(err)
-	}
-	select {
-	case <-opened:
-	case <-time.After(20 * time.Second):
-		t.Fatalf("no channel in 20 s (ICE %s, connection %s)", pc.ICEConnectionState(), pc.ConnectionState())
 	}
 	return p
 }
@@ -255,7 +326,7 @@ func (p *page) expect(typ byte, stream uint32) wisp.Packet {
 
 func TestWispOverWebRTC(t *testing.T) {
 	e := startEntry(t, nil)
-	link := rtc.Link(rtc.DefaultSite, []netip.AddrPort{e.addr}, e.state)
+	link := rtc.Link(rtc.DefaultSite, rtc.PageSettings, []netip.AddrPort{e.addr}, e.state)
 	p := openPage(t, link)
 
 	// Wisp v2, the server's INFO first.
@@ -327,7 +398,7 @@ func TestWispOverWebRTC(t *testing.T) {
 
 func TestSeveralPages(t *testing.T) {
 	e := startEntry(t, nil)
-	link := rtc.Link(rtc.DefaultSite, []netip.AddrPort{e.addr}, e.state)
+	link := rtc.Link(rtc.DefaultSite, rtc.PageSettings, []netip.AddrPort{e.addr}, e.state)
 	a, b := openPage(t, link), openPage(t, link)
 	for _, p := range []*page{a, b} {
 		p.expect(wisp.TypeInfo, 0)
@@ -403,5 +474,157 @@ func TestSTUN(t *testing.T) {
 	f := startEntry(t, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")})
 	if resp := check(t, f.addr, f.state.Ufrag+":page1", f.state.Pwd); resp != nil {
 		t.Error("answered a check from outside --rtc-from")
+	}
+}
+
+// secondAddr is another local address to bind next to 127.0.0.1:
+// 127.0.0.2 where the system has it (Linux), otherwise ::1.
+func secondAddr(t *testing.T) netip.Addr {
+	t.Helper()
+	for _, text := range []string{"127.0.0.2", "::1"} {
+		a := netip.MustParseAddr(text)
+		pc, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(a, 0)))
+		if err == nil {
+			pc.Close()
+			return a
+		}
+	}
+	t.Skip("no local address besides 127.0.0.1")
+	return netip.Addr{}
+}
+
+// answeredFrom sends a good check to the entry from an unconnected socket
+// and returns the address the answer came from; invalid if none came.
+func answeredFrom(t *testing.T, e *entry, to netip.AddrPort) netip.AddrPort {
+	t.Helper()
+	// From 127.0.0.1 (or ::1): with one socket on the unspecified address,
+	// the system would answer a check to 127.0.0.2 from 127.0.0.1.
+	from := netip.MustParseAddr("127.0.0.1")
+	if to.Addr().Is6() {
+		from = netip.IPv6Loopback()
+	}
+	conn, err := net.ListenUDP("udp", net.UDPAddrFromAddrPort(netip.AddrPortFrom(from, 0)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	req := stun.MustBuild(stun.TransactionID, stun.BindingRequest, stun.NewUsername(e.state.Ufrag+":page1"),
+		stun.NewShortTermIntegrity(e.state.Pwd), stun.Fingerprint)
+	if _, err := conn.WriteToUDPAddrPort(req.Raw, to); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+	buf := make([]byte, 1500)
+	n, src, err := conn.ReadFromUDPAddrPort(buf)
+	if err != nil {
+		return netip.AddrPort{}
+	}
+	resp := &stun.Message{Raw: buf[:n]}
+	if err := resp.Decode(); err != nil || resp.Type != stun.BindingSuccess {
+		t.Fatalf("answer %v %v", resp, err)
+	}
+	return netip.AddrPortFrom(src.Addr().Unmap(), src.Port())
+}
+
+// One socket per address: each answers from its own address, on one port,
+// and an address that goes away takes its socket with it.
+func TestSocketPerAddress(t *testing.T) {
+	first, second := netip.MustParseAddr("127.0.0.1"), secondAddr(t)
+	e := startEntryOn(t, nil, []netip.Addr{first, second}, server.SocketHooks{})
+	port := uint16(e.socks.Port())
+	if port == 0 || !e.socks.Has(first) || !e.socks.Has(second) || len(e.socks.Addrs()) != 2 {
+		t.Fatalf("port %d, addresses %v", port, e.socks.Addrs())
+	}
+	for _, a := range []netip.Addr{first, second} {
+		to := netip.AddrPortFrom(a, port)
+		if got := answeredFrom(t, e, to); got != to {
+			t.Errorf("a check to %s was answered from %s", to, got)
+		}
+	}
+
+	// Updating with the same list changes nothing; without second, its
+	// socket closes.
+	if failed := e.socks.Update([]netip.Addr{first, second}); len(failed) > 0 {
+		t.Fatal(failed[0])
+	}
+	if failed := e.socks.Update([]netip.Addr{first}); len(failed) > 0 {
+		t.Fatal(failed[0])
+	}
+	if e.socks.Has(second) {
+		t.Errorf("%s still has a socket", second)
+	}
+	if got := answeredFrom(t, e, netip.AddrPortFrom(second, port)); got.IsValid() {
+		t.Errorf("a check to the gone %s was answered from %s", second, got)
+	}
+	if got := answeredFrom(t, e, netip.AddrPortFrom(first, port)); got != netip.AddrPortFrom(first, port) {
+		t.Errorf("answered from %s", got)
+	}
+	// And comes back on the same port.
+	if failed := e.socks.Update([]netip.Addr{first, second}); len(failed) > 0 {
+		t.Fatal(failed[0])
+	}
+	if got := answeredFrom(t, e, netip.AddrPortFrom(second, port)); got != netip.AddrPortFrom(second, port) {
+		t.Errorf("answered from %s", got)
+	}
+
+	// A port another socket has: the bind fails, and says so.
+	other := rtc.NewServer(rtc.Options{State: e.state})
+	defer other.Close()
+	taken := other.Sockets(int(port))
+	defer taken.Close()
+	failed := taken.Update([]netip.Addr{first})
+	if len(failed) != 1 || !rtc.AddrInUse(failed[0]) || failed[0].Addr != first {
+		t.Errorf("bind on a taken port: %v", failed)
+	}
+}
+
+// INTERFACES marks the interface holding the address the page's checks
+// went to, and PEERS and STATUS work over WebRTC as over a WebSocket.
+func TestArrivedOverWebRTC(t *testing.T) {
+	first, second := netip.MustParseAddr("127.0.0.1"), secondAddr(t)
+	ifaces := []netif.Interface{
+		{Name: "lanA", Index: 1, LAN: true, Addrs: []netip.Prefix{netip.PrefixFrom(first, 8)}},
+		{Name: "lanB", Index: 2, LAN: true, Addrs: []netip.Prefix{netip.PrefixFrom(second, second.BitLen())}},
+		{Name: "lanC", Index: 3, LAN: true, Addrs: []netip.Prefix{netip.MustParsePrefix("192.0.2.10/24")}},
+	}
+	e := startEntryOn(t, nil, []netip.Addr{first, second}, server.SocketHooks{
+		Interfaces: func() ([]netif.Interface, error) { return ifaces, nil },
+	})
+	port := uint16(e.socks.Port())
+	for addr, want := range map[netip.Addr]string{first: "lanA", second: "lanB"} {
+		link := rtc.Link(rtc.DefaultSite, rtc.PagePair, []netip.AddrPort{netip.AddrPortFrom(addr, port)}, e.state)
+		p := openPage(t, link)
+		info, err := wisp.ParseInfo(p.expect(wisp.TypeInfo, 0).Payload)
+		if err != nil || !info.HasSockets() || !info.HasRelayInfo() {
+			t.Fatalf("INFO %+v %v", info, err)
+		}
+		p.send(wisp.MarshalInfo(wisp.Info{Major: 2, Extensions: []wisp.Extension{wisp.SocketsInfo(), wisp.RelayInfo()}}))
+		p.expect(wisp.TypeContinue, 0)
+
+		p.send(wisp.MarshalInterfaces(nil))
+		var got []netif.Interface
+		if err := json.Unmarshal(p.expect(wisp.TypeInterfaces, 0).Payload, &got); err != nil {
+			t.Fatal(err)
+		}
+		var arrived []string
+		for _, ifc := range got {
+			if ifc.Arrived {
+				arrived = append(arrived, ifc.Name)
+			}
+		}
+		if len(arrived) != 1 || arrived[0] != want {
+			t.Errorf("via %s: arrived on %v, want %s", addr, arrived, want)
+		}
+
+		p.send(wisp.MarshalStatus(nil))
+		p.send(wisp.MarshalPeers(nil))
+		var st server.Status
+		if err := json.Unmarshal(p.expect(wisp.TypeStatus, 0).Payload, &st); err != nil || st.RTC == nil || st.RTC.Port != int(port) {
+			t.Errorf("STATUS %+v %v", st, err)
+		}
+		if body := p.expect(wisp.TypePeers, 0).Payload; string(body) != `{"source":"none","peers":[]}` {
+			t.Errorf("PEERS %s", body)
+		}
+		p.pc.Close()
 	}
 }

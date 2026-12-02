@@ -709,6 +709,66 @@ func TestInterfacesPacket(t *testing.T) {
 	}
 }
 
+// INTERFACES marks the interface holding the address the WebSocket came
+// in on: here 127.0.0.1, the test server's.
+func TestInterfacesArrived(t *testing.T) {
+	p := netip.MustParsePrefix
+	ifaces := append(fakeInterfaces(), netif.Interface{Name: "lan2", Index: 104, LAN: true, Addrs: []netip.Prefix{p("127.0.0.1/8")}})
+	url, _, _ := socketServer(t, "", SocketHooks{Interfaces: func() ([]netif.Interface, error) { return ifaces, nil }})
+	c := socketsClient(t, url)
+	for range 2 {
+		c.send(wisp.MarshalInterfaces(nil))
+		var got []netif.Interface
+		if err := json.Unmarshal(c.expectInfo(wisp.TypeInterfaces), &got); err != nil {
+			t.Fatal(err)
+		}
+		var arrived []string
+		for _, ifc := range got {
+			if ifc.Arrived {
+				arrived = append(arrived, ifc.Name)
+			}
+		}
+		if !reflect.DeepEqual(arrived, []string{"lan2"}) {
+			t.Errorf("arrived on %v", arrived)
+		}
+	}
+	// The hook's list isn't changed.
+	for _, ifc := range ifaces {
+		if ifc.Arrived {
+			t.Errorf("%s marked in the hook's list", ifc.Name)
+		}
+	}
+}
+
+func TestMarkArrived(t *testing.T) {
+	list := fakeInterfaces()
+	for local, want := range map[string]string{
+		"192.0.2.10":        "lan0",
+		"::ffff:192.0.2.10": "lan0",
+		"fe80::1%lan0":      "lan0",
+		"198.51.100.10":     "lan1",
+		"100.64.0.5":        "tun0",
+		"100.64.0.6":        "", // a tailnet node's own address: on no interface
+		"127.0.0.1":         "", // a reverse proxy on loopback
+		"0.0.0.0":           "",
+		"":                  "",
+	} {
+		addr, _ := netip.ParseAddr(local) // "": invalid, unknown
+		got := ""
+		for _, ifc := range markArrived(list, addr) {
+			if ifc.Arrived {
+				if got != "" {
+					t.Errorf("%s: two interfaces marked", local)
+				}
+				got = ifc.Name
+			}
+		}
+		if got != want {
+			t.Errorf("%s: arrived on %q, want %q", local, got, want)
+		}
+	}
+}
+
 func TestSocketLimits(t *testing.T) {
 	rules := `
 		[limits]

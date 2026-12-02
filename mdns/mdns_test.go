@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/netip"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -290,4 +291,83 @@ func TestBrowserCachesAndSerializes(t *testing.T) {
 		t.Errorf("waiting caller: %v", err)
 	}
 	<-b.lock
+}
+
+// Resolve asks for each name's A and AAAA records with the
+// unicast-response bit, once per name whatever its case.
+func TestResolveQuestions(t *testing.T) {
+	const page = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0.local"
+	l := newLookup([]string{page, strings.ToUpper(page) + ".", "other.local"})
+	want := []dnsmessage.Question{
+		{Name: name(page + "."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET | unicastResponse},
+		{Name: name(page + "."), Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET | unicastResponse},
+		{Name: name("other.local."), Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET | unicastResponse},
+		{Name: name("other.local."), Type: dnsmessage.TypeAAAA, Class: dnsmessage.ClassINET | unicastResponse},
+	}
+	if !reflect.DeepEqual(l.questions, want) {
+		t.Fatalf("questions %v", l.questions)
+	}
+	msg, err := queryPacket(testID, l.questions[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	// AAAA, class IN with the top bit set.
+	if tail := msg[len(msg)-4:]; !bytes.Equal(tail, []byte{0x00, 0x1c, 0x80, 0x01}) {
+		t.Errorf("question type and class % x", tail)
+	}
+}
+
+// addrResponse answers for a page's mDNS names: an A record in the
+// answers, an AAAA among the additional records, a record going away and
+// a name nobody asked about.
+func addrResponse(t *testing.T, id uint16) []byte {
+	t.Helper()
+	b := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: id, Response: true, Authoritative: true})
+	must(t, b.StartAnswers())
+	must(t, b.AResource(flush("0F1E2D3C-4b5a-6978-8796-a5b4c3d2e1f0.local."), dnsmessage.AResource{A: [4]byte{192, 0, 2, 23}}))
+	must(t, b.AResource(hdr("someone-else.local."), dnsmessage.AResource{A: [4]byte{192, 0, 2, 99}}))
+	goodbye := hdr("0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0.local.")
+	goodbye.TTL = 0
+	must(t, b.AResource(goodbye, dnsmessage.AResource{A: [4]byte{192, 0, 2, 98}}))
+	must(t, b.StartAdditionals())
+	must(t, b.AAAAResource(flush("9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d.local."), dnsmessage.AAAAResource{AAAA: netip.MustParseAddr("fe80::1234").As16()}))
+	must(t, b.AAAAResource(flush("9a8b7c6d-5e4f-4a3b-9c2d-1e0f9a8b7c6d.local."), dnsmessage.AAAAResource{AAAA: netip.MustParseAddr("2001:db8::23").As16()}))
+	msg, err := b.Finish()
+	must(t, err)
+	return msg
+}
+
+func TestResolveAnswers(t *testing.T) {
+	first, second := "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0.local", "9A8B7C6D-5E4F-4A3B-9C2D-1E0F9A8B7C6D.local"
+	// Another query's response, and a query, are ignored.
+	l := newLookup([]string{first, second})
+	if l.add(addrResponse(t, testID+1), testID, "en0") || len(l.found) != 0 {
+		t.Errorf("took another query's response: %v", l.found)
+	}
+	query, _ := queryPacket(testID, l.questions[0])
+	if l.add(query, testID, "en0") || len(l.found) != 0 {
+		t.Errorf("took a query: %v", l.found)
+	}
+	// The response to this query, keyed by the names as given; link-local
+	// addresses get the interface's zone.
+	if !l.add(addrResponse(t, testID), testID, "en0") {
+		t.Error("not done with an address for each name")
+	}
+	want := map[string][]netip.Addr{
+		first:  {netip.MustParseAddr("192.0.2.23")},
+		second: {netip.MustParseAddr("fe80::1234%en0"), netip.MustParseAddr("2001:db8::23")},
+	}
+	if !reflect.DeepEqual(l.found, want) {
+		t.Errorf("found %v", l.found)
+	}
+
+	// An ordinary mDNS response (ID 0) counts too; a name still missing
+	// keeps the lookup going.
+	l = newLookup([]string{first, "missing.local"})
+	if l.add(addrResponse(t, 0), testID, "en0") {
+		t.Error("done without an address for missing.local")
+	}
+	if got := l.found[first]; len(l.found) != 1 || len(got) != 1 || got[0] != netip.MustParseAddr("192.0.2.23") {
+		t.Errorf("found %v", l.found)
+	}
 }

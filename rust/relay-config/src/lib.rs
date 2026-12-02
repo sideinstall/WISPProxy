@@ -640,6 +640,46 @@ mod tests {
         assert!(!config.udp_allowed(ip("239.255.255.250"), 1900));
     }
 
+    #[cfg(feature = "template-pairing")]
+    #[test]
+    fn pairing_template() {
+        let config = Config::from_toml("templates = [\"pairing\"]").unwrap();
+        assert_eq!(config.templates, ["pairing"]);
+
+        // It connects nowhere.
+        assert!(!config.tailnet_allowed(ip("192.168.1.23"), 49152));
+        assert!(!config.tailnet_allowed(ip("100.101.102.103"), 50000));
+        assert!(!config.address_allowed(ip("192.168.1.23")));
+        assert!(!config.internet_allowed("gsa.apple.com", 443));
+
+        // A TCP listener for the iPhone, an IPv4 UDP socket for the announcements.
+        for (proto, addr, port, want) in [
+            ("tcp", "0.0.0.0", 0, true),
+            ("tcp", "0.0.0.0", 50890, true),
+            ("tcp", "::", 0, true),
+            ("tcp", "::", 50890, true),
+            ("tcp", "0.0.0.0", 50891, false),
+            ("udp", "0.0.0.0", 0, true),
+            ("udp", "0.0.0.0", 5353, false),
+            ("udp", "::", 0, false),
+        ] {
+            let rules = config.listen_rules(proto, ip(addr), port);
+            assert_eq!(!rules.is_empty(), want, "{proto} {addr}:{port}");
+            for r in rules {
+                assert!(r.lets(ip("192.168.1.23")) && !r.lets(ip("17.253.144.10")));
+            }
+        }
+        assert!(config.udp_allowed(ip("224.0.0.251"), 5353));
+        assert!(!config.udp_allowed(ip("ff02::fb"), 5353));
+        assert!(config.udp_group_allowed(ip("224.0.0.251")));
+    }
+
+    #[cfg(not(feature = "template-pairing"))]
+    #[test]
+    fn pairing_template_left_out() {
+        assert!(template("pairing").is_none());
+    }
+
     #[cfg(not(feature = "template-sideinstall"))]
     #[test]
     fn sideinstall_template_left_out() {

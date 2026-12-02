@@ -5,3 +5,5 @@
 /state/
 # Rust build output (rust/relay-config is its own workspace)
 target/
+# Release builds (scripts/build.sh)
+/dist/

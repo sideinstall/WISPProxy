@@ -9,7 +9,9 @@
 // combine: the tailnet (--tailnet) and this host's own LAN (--lan, its mDNS
 // peers). --rtc adds an entry over WebRTC data channels for pages on the LAN
 // without a certificate they trust. --dev is a preset for local development
-// and implies --lan.
+// and implies --lan. --pairing is a preset that only lets a page pair an
+// iPhone on this host's LAN, in place of the old pairing helper; started
+// with no arguments at all (double-clicked), the proxy runs it.
 package main
 
 import (
@@ -41,6 +43,10 @@ import (
 
 const devListen = "0.0.0.0:8790"
 
+// errNoTailnet is what --tailnet and --exit-node say in a build without the
+// tailnet.
+var errNoTailnet = errors.New("not in this build (it was built with -tags no_tailnet)")
+
 type flags struct {
 	configPath string
 	listen     string
@@ -68,7 +74,10 @@ type flags struct {
 	rtcRotate bool
 	rtcFrom   string
 	site      string
+	link      string
+	linkPage  rtc.Page // --link, resolved by checkFlags
 
+	pairing bool
 	dev     bool
 	verbose bool
 
@@ -76,41 +85,48 @@ type flags struct {
 	listTemps    bool
 	showTemplate string
 	version      bool
+
+	// set lists the flags given on the command line.
+	set map[string]bool
 }
 
-func parseFlags() *flags {
-	f := &flags{}
-	flag.StringVar(&f.configPath, "config", "", "config `file` (TOML): allowed origins, limits and allow rules")
-	flag.StringVar(&f.listen, "listen", "", "serve plain HTTP/WebSocket (ws://) on `addr`, e.g. 127.0.0.1:8790 behind a reverse proxy")
-	flag.BoolVar(&f.trustProxy, "trust-proxy", false, "take the client address and scheme from X-Forwarded-For/-Proto (only behind a reverse proxy you run)")
-	flag.StringVar(&f.tlsListen, "tls-listen", ":443", "`addr` for the HTTPS listener of --tls-cert or --acme; empty: none (with --tailnet, --tls-cert then serves only the tailnet)")
-	flag.StringVar(&f.tlsCert, "tls-cert", "", "serve HTTPS/wss with this certificate chain `file` (PEM; reloaded when it changes); with --tailnet, also used on the tailnet instead of Tailscale's certificate")
-	flag.StringVar(&f.tlsKey, "tls-key", "", "private key `file` (PEM) for --tls-cert")
-	flag.StringVar(&f.acmeDomains, "acme", "", "serve HTTPS/wss with Let's Encrypt certificates for these `domains` (comma-separated; TLS-ALPN-01, needs --tls-listen reachable on port 443); implies accepting Let's Encrypt's subscriber agreement")
-	flag.StringVar(&f.acmeCache, "acme-cache", "", "`dir` for ACME account and certificates (default: user cache dir/wispproxy/acme)")
-	flag.StringVar(&f.acmeEmail, "acme-email", "", "contact `email` for the ACME account (optional)")
-	flag.BoolVar(&f.tailnet, "tailnet", false, "join a tailnet as its own node: serve wss on its ts.net name with Tailscale's certificate, list tailnet peers in /api/peers, and dial what the tailnet owns (tailnet addresses, other nodes' subnet routes) through the node")
-	flag.StringVar(&f.hostname, "hostname", "wispproxy", "tailnet node `name` for --tailnet (it appears in Certificate Transparency logs)")
-	flag.StringVar(&f.stateDir, "state-dir", "", "`dir` for the tailnet node's keys and certificates (default: user config dir/wispproxy/tsnet-<hostname>)")
-	flag.StringVar(&f.controlURL, "control-url", "", "coordination server `url` for --tailnet, e.g. a Headscale server (default: Tailscale)")
-	flag.BoolVar(&f.ephemeral, "ephemeral", false, "register the tailnet node as ephemeral")
-	flag.StringVar(&f.exitNode, "exit-node", "", "with --tailnet: the exit is this Tailscale exit `node` (name or Tailscale IP): destinations the tailnet doesn't own (other addresses, internet hosts) leave through it instead of from this host, and are refused while it is offline or unknown")
-	flag.BoolVar(&f.lan, "lan", false, "use this host's own LAN: list Apple devices on it (mDNS) in /api/peers. It changes no dialing and serves nothing by itself: pages connect through --listen, --tls-cert, --acme, --tailnet or --rtc")
-	flag.StringVar(&f.rtcAddr, "rtc", "", "accept Wisp sessions over WebRTC data channels on this UDP `addr` (e.g. :8791): pages on this host's LAN reach it without a certificate they trust. Prints a link and a QR code that open the page with it; the link holds a password")
-	flag.StringVar(&f.rtcState, "rtc-state", "", "`file` keeping --rtc's ICE username, password and DTLS certificate, so links keep working across restarts (default: user config dir/wispproxy/rtc.json)")
-	flag.BoolVar(&f.rtcRotate, "rtc-rotate", false, "make a new --rtc username, password and certificate: links printed before stop working")
-	flag.StringVar(&f.rtcFrom, "rtc-from", "", "answer --rtc only from these comma-separated `cidrs` (default: local addresses: private, link-local, carrier-grade NAT and tailnet, loopback)")
-	flag.StringVar(&f.site, "site", rtc.DefaultSite, "the `url` of the page --rtc's link opens")
-	flag.BoolVar(&f.dev, "dev", false, "local development preset: --lan, listen on "+devListen+" (unless --listen), the sideinstall template, this host's private subnets (ports 49152-65535) and http://localhost:5173-style origins; added to --config if given")
-	flag.BoolVar(&f.verbose, "v", false, "log every stream, and tsnet's own logs")
-	flag.BoolVar(&f.check, "check", false, "check the config, print what it allows, and exit")
-	flag.BoolVar(&f.listTemps, "templates", false, "list the built-in templates and exit")
-	flag.StringVar(&f.showTemplate, "show-template", "", "print a built-in template's TOML and exit")
-	flag.BoolVar(&f.version, "version", false, "print the version and exit")
-	flag.Usage = func() {
-		out := flag.CommandLine.Output()
+// newFlagSet defines the flags on a new flag set, writing into f.
+func newFlagSet(f *flags, handling flag.ErrorHandling) *flag.FlagSet {
+	fs := flag.NewFlagSet("wispproxy", handling)
+	fs.StringVar(&f.configPath, "config", "", "config `file` (TOML): allowed origins, limits and allow rules")
+	fs.StringVar(&f.listen, "listen", "", "serve plain HTTP/WebSocket (ws://) on `addr`, e.g. 127.0.0.1:8790 behind a reverse proxy")
+	fs.BoolVar(&f.trustProxy, "trust-proxy", false, "take the client address and scheme from X-Forwarded-For/-Proto (only behind a reverse proxy you run)")
+	fs.StringVar(&f.tlsListen, "tls-listen", ":443", "`addr` for the HTTPS listener of --tls-cert or --acme; empty: none (with --tailnet, --tls-cert then serves only the tailnet)")
+	fs.StringVar(&f.tlsCert, "tls-cert", "", "serve HTTPS/wss with this certificate chain `file` (PEM; reloaded when it changes); with --tailnet, also used on the tailnet instead of Tailscale's certificate")
+	fs.StringVar(&f.tlsKey, "tls-key", "", "private key `file` (PEM) for --tls-cert")
+	fs.StringVar(&f.acmeDomains, "acme", "", "serve HTTPS/wss with Let's Encrypt certificates for these `domains` (comma-separated; TLS-ALPN-01, needs --tls-listen reachable on port 443); implies accepting Let's Encrypt's subscriber agreement")
+	fs.StringVar(&f.acmeCache, "acme-cache", "", "`dir` for ACME account and certificates (default: user cache dir/wispproxy/acme)")
+	fs.StringVar(&f.acmeEmail, "acme-email", "", "contact `email` for the ACME account (optional)")
+	fs.BoolVar(&f.tailnet, "tailnet", false, "join a tailnet as its own node: serve wss on its ts.net name with Tailscale's certificate, list tailnet peers in PEERS, and dial what the tailnet owns (tailnet addresses, other nodes' subnet routes) through the node")
+	fs.StringVar(&f.hostname, "hostname", "wispproxy", "tailnet node `name` for --tailnet (it appears in Certificate Transparency logs)")
+	fs.StringVar(&f.stateDir, "state-dir", "", "`dir` for the tailnet node's keys and certificates (default: user config dir/wispproxy/tsnet-<hostname>)")
+	fs.StringVar(&f.controlURL, "control-url", "", "coordination server `url` for --tailnet, e.g. a Headscale server (default: Tailscale)")
+	fs.BoolVar(&f.ephemeral, "ephemeral", false, "register the tailnet node as ephemeral")
+	fs.StringVar(&f.exitNode, "exit-node", "", "with --tailnet: the exit is this Tailscale exit `node` (name or Tailscale IP): destinations the tailnet doesn't own (other addresses, internet hosts) leave through it instead of from this host, and are refused while it is offline or unknown")
+	fs.BoolVar(&f.lan, "lan", false, "use this host's own LAN: list Apple devices on it (mDNS) in PEERS. It changes no dialing and serves nothing by itself: pages connect through --listen, --tls-cert, --acme, --tailnet or --rtc")
+	fs.StringVar(&f.rtcAddr, "rtc", "", "accept Wisp sessions over WebRTC data channels on this UDP `addr` (e.g. :8791, one socket on each of this host's addresses; or 192.0.2.10:8791): pages on this host's LAN reach it without a certificate they trust. Prints a link and a QR code that open the page with it; the link holds a password")
+	fs.StringVar(&f.rtcState, "rtc-state", "", "`file` keeping --rtc's ICE username, password and DTLS certificate, so links keep working across restarts (default: user config dir/wispproxy/rtc.json; with --pairing, new ones on every start)")
+	fs.BoolVar(&f.rtcRotate, "rtc-rotate", false, "make a new --rtc username, password and certificate: links printed before stop working")
+	fs.StringVar(&f.rtcFrom, "rtc-from", "", "answer --rtc only from these comma-separated `cidrs` (default: local addresses: private, link-local, carrier-grade NAT and tailnet, loopback)")
+	fs.StringVar(&f.site, "site", "", "the `url` of the page --rtc's link opens (default: $SIW_SITE; on Windows the site this program was downloaded from; else "+rtc.DefaultSite+")")
+	fs.StringVar(&f.link, "link", "", "the `page` --rtc's link opens: settings (the page's connection) or pair (pairing only, beside the page's own connection); default settings, pair with --pairing")
+	fs.BoolVar(&f.pairing, "pairing", false, "pairing mode, in place of the pairing helper: only the WebRTC entry (UDP "+pairingRTC[1:]+" unless --rtc), only the built-in pairing template (a TCP listener and mDNS announcements on this host's LAN; it connects nowhere), a new link and QR code that open the pairing page on every start. The default when started with no arguments")
+	fs.BoolVar(&f.dev, "dev", false, "local development preset: --lan, listen on "+devListen+" (unless --listen), the sideinstall template, this host's private subnets (ports 49152-65535) and http://localhost:5173-style origins; added to --config if given")
+	fs.BoolVar(&f.verbose, "v", false, "log every stream, and tsnet's own logs")
+	fs.BoolVar(&f.check, "check", false, "check the config, print what it allows, and exit")
+	fs.BoolVar(&f.listTemps, "templates", false, "list the built-in templates and exit")
+	fs.StringVar(&f.showTemplate, "show-template", "", "print a built-in template's TOML and exit")
+	fs.BoolVar(&f.version, "version", false, "print the version and exit")
+	fs.Usage = func() {
+		out := fs.Output()
 		fmt.Fprintf(out, "wispproxy %s: a Wisp proxy for web pages\n\n", server.Version)
 		fmt.Fprintf(out, "usage:\n")
+		fmt.Fprintf(out, "  wispproxy                                           # pairing mode, as --pairing (also when double-clicked)\n")
 		fmt.Fprintf(out, "  wispproxy --dev                                     # local development\n")
 		fmt.Fprintf(out, "  wispproxy --config wispproxy.toml --acme wisp.example.com\n")
 		fmt.Fprintf(out, "  wispproxy --config wispproxy.toml --tailnet --hostname wisp\n")
@@ -119,13 +135,19 @@ func parseFlags() *flags {
 		fmt.Fprintf(out, "three independent switches:\n")
 		fmt.Fprintf(out, "  --tailnet            the proxy is a tailnet node: wss on its ts.net name, tailnet peers, and what the\n")
 		fmt.Fprintf(out, "                       tailnet owns (tailnet addresses, subnet routes) dialed through it\n")
-		fmt.Fprintf(out, "  --lan                this host's LAN: Apple devices on it (mDNS) in /api/peers\n")
+		fmt.Fprintf(out, "  --lan                this host's LAN: Apple devices on it (mDNS) in PEERS\n")
 		fmt.Fprintf(out, "  --exit-node <node>   everything else leaves through a Tailscale exit node (needs --tailnet);\n")
 		fmt.Fprintf(out, "                       without it, from this host\n\n")
 		fmt.Fprintf(out, "the WebRTC entry:\n")
 		fmt.Fprintf(out, "  --rtc <addr>         Wisp over WebRTC data channels on a UDP port, for an https page on this host's\n")
 		fmt.Fprintf(out, "                       LAN (or tailnet) without a certificate it trusts: the link and QR code it prints\n")
-		fmt.Fprintf(out, "                       carry the certificate's fingerprint and a password. Treat the link like a password\n\n")
+		fmt.Fprintf(out, "                       carry the certificate's fingerprint and a password. Treat the link like a password.\n")
+		fmt.Fprintf(out, "                       If this host's firewall keeps the page out, the page shows a line starting with\n")
+		fmt.Fprintf(out, "                       siw-answer: paste it into the proxy's standard input (its window) and press Enter\n\n")
+		fmt.Fprintf(out, "pairing mode, in place of the pairing helper:\n")
+		fmt.Fprintf(out, "  --pairing            only the WebRTC entry on UDP %s and the pairing template: a page may pair an\n", pairingRTC[1:])
+		fmt.Fprintf(out, "                       iPhone on this host's LAN (a TCP listener, mDNS announcements) and connect nowhere.\n")
+		fmt.Fprintf(out, "                       Scan the QR code it prints with the iPhone's camera\n\n")
 		fmt.Fprintf(out, "the socket extension (TCP listeners, UDP sockets, multicast) needs allow.listen and allow.udp rules;\n")
 		fmt.Fprintf(out, "the sideinstall template has the ones pairing needs. --check shows what a config allows.\n\n")
 		fmt.Fprintf(out, "setups for Sideinstall Web (pairing, in any of them, needs this host on the iPhone's Wi-Fi):\n")
@@ -134,21 +156,105 @@ func parseFlags() *flags {
 		fmt.Fprintf(out, "  LAN only      --lan --rtc :8791  Safari connects over WebRTC with the printed link (or to a listener with a\n")
 		fmt.Fprintf(out, "                                   certificate it trusts); installing works if this host reaches the iPhone without NAT\n")
 		fmt.Fprintf(out, "  both          --tailnet --lan    the iPhone runs the Tailscale app; Safari uses the ts.net name; installing over\n")
-		fmt.Fprintf(out, "                                   the tailnet\n\n")
-		flag.PrintDefaults()
+		fmt.Fprintf(out, "                                   the tailnet\n")
+		fmt.Fprintf(out, "  pairing only  --pairing          next to a page connected some other way: the page pairs through this\n")
+		fmt.Fprintf(out, "                                   host, which only needs to be on the iPhone's Wi-Fi\n\n")
+		if !tailnetBuilt {
+			fmt.Fprintf(out, "this build leaves out the tailnet (-tags no_tailnet): --tailnet and --exit-node fail.\n\n")
+		}
+		fs.PrintDefaults()
 	}
-	flag.Parse()
-	if flag.NArg() > 0 {
-		fmt.Fprintf(os.Stderr, "unexpected argument %q\n", flag.Arg(0))
-		flag.Usage()
-		os.Exit(2)
+	return fs
+}
+
+// parseArgs parses the command line.
+func parseArgs(args []string, handling flag.ErrorHandling) (*flags, error) {
+	f := &flags{set: map[string]bool{}}
+	fs := newFlagSet(f, handling)
+	if err := fs.Parse(args); err != nil {
+		return nil, err
 	}
-	return f
+	if fs.NArg() > 0 {
+		return nil, fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+	fs.Visit(func(fl *flag.Flag) { f.set[fl.Name] = true })
+	return f, nil
+}
+
+// pairingExcludes are the flags --pairing leaves no room for.
+var pairingExcludes = []string{
+	"config", "dev", "listen", "trust-proxy", "tls-listen", "tls-cert", "tls-key",
+	"acme", "acme-cache", "acme-email", "tailnet", "hostname", "state-dir", "control-url",
+	"ephemeral", "exit-node", "lan",
+}
+
+// checkFlags checks the flags go together and applies the --pairing
+// preset and the defaults that depend on others: --rtc's port, --link and
+// --site.
+func checkFlags(f *flags) error {
+	if !tailnetBuilt {
+		if f.tailnet {
+			return fmt.Errorf("--tailnet: %w", errNoTailnet)
+		}
+		if f.exitNode != "" {
+			return fmt.Errorf("--exit-node: %w", errNoTailnet)
+		}
+	}
+	if f.pairing {
+		for _, name := range pairingExcludes {
+			if f.set[name] {
+				return fmt.Errorf("--pairing serves only the WebRTC entry, with the pairing template: leave out --%s", name)
+			}
+		}
+		if f.rtcAddr == "" {
+			f.rtcAddr = pairingRTC
+		}
+	}
+	if f.exitNode != "" && !f.tailnet {
+		return errors.New("--exit-node needs --tailnet: the exit node is used through the proxy's own tailnet node")
+	}
+	if (f.tlsCert == "") != (f.tlsKey == "") {
+		return errors.New("--tls-cert and --tls-key go together")
+	}
+	if f.tlsCert != "" && f.acmeDomains != "" {
+		return errors.New("use either --tls-cert or --acme, not both")
+	}
+	if f.tlsListen == "" && !f.tailnet && (f.tlsCert != "" || f.acmeDomains != "") {
+		return errors.New("--tls-listen is empty: --tls-cert and --acme need an address")
+	}
+	link := f.link
+	if link == "" {
+		link = string(rtc.PageSettings)
+		if f.pairing {
+			link = string(rtc.PagePair)
+		}
+	}
+	page, err := rtc.ParsePage(link)
+	if err != nil {
+		return fmt.Errorf("--link %w", err)
+	}
+	f.linkPage = page
+	if f.site == "" {
+		f.site = defaultSite()
+	}
+	return nil
 }
 
 func main() {
 	log.SetFlags(log.LstdFlags)
-	f := parseFlags()
+	args := os.Args[1:]
+	if len(args) == 0 {
+		// Double-clicked (Windows), or started bare: pairing mode, in a
+		// window that stays open on an error.
+		args = []string{"--pairing"}
+		waitOnError = true
+	}
+	f, err := parseArgs(args, flag.ExitOnError)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		newFlagSet(&flags{}, flag.ExitOnError).Usage()
+		exit(2)
+	}
 
 	switch {
 	case f.version:
@@ -171,6 +277,10 @@ func main() {
 		return
 	}
 
+	if err := checkFlags(f); err != nil {
+		fatalf("%v", err)
+	}
+
 	cfg, err := loadConfig(f)
 	if err != nil {
 		fatalf("%v", err)
@@ -185,28 +295,19 @@ func main() {
 	if f.dev && listen == "" {
 		listen = devListen
 	}
-	if f.exitNode != "" && !f.tailnet {
-		fatalf("--exit-node needs --tailnet: the exit node is used through the proxy's own tailnet node")
-	}
-	if (f.tlsCert == "") != (f.tlsKey == "") {
-		fatalf("--tls-cert and --tls-key go together")
-	}
-	if f.tlsCert != "" && f.acmeDomains != "" {
-		fatalf("use either --tls-cert or --acme, not both")
-	}
-	if f.tlsListen == "" && !f.tailnet && (f.tlsCert != "" || f.acmeDomains != "") {
-		fatalf("--tls-listen is empty: --tls-cert and --acme need an address")
-	}
 	if listen == "" && f.tlsCert == "" && f.acmeDomains == "" && !f.tailnet && f.rtcAddr == "" {
-		fmt.Fprintln(os.Stderr, "nothing to serve: give --listen, --tls-cert/--tls-key, --acme, --tailnet, --rtc or --dev")
-		flag.Usage()
-		os.Exit(2)
+		fmt.Fprintln(os.Stderr, "nothing to serve: give --listen, --tls-cert/--tls-key, --acme, --tailnet, --rtc, --dev or --pairing")
+		newFlagSet(&flags{}, flag.ExitOnError).Usage()
+		exit(2)
 	}
 	if len(cfg.AllowedOrigins) == 0 && (listen != "" || f.tlsCert != "" || f.acmeDomains != "" || f.tailnet) {
 		log.Printf("warning: no allowed_origins in the config, so the WebSocket endpoint refuses every page")
 	}
 	if !cfg.HasRules() {
 		log.Printf("warning: no allow rules in the config, so every destination is blocked")
+	}
+	if f.pairing {
+		printPairingIntro(os.Stdout)
 	}
 	var entry *rtcEntry
 	if f.rtcAddr != "" {
@@ -219,9 +320,12 @@ func main() {
 	defer stop()
 
 	opts := server.Options{Config: cfg, Dev: f.dev, LAN: lan, TrustProxy: f.trustProxy, Verbose: f.verbose}
+	if f.pairing {
+		opts.Profile = server.ProfilePairing
+	}
 	if entry != nil {
 		opts.RTC = &server.RTCInfo{Port: entry.port}
-		opts.Listeners = append(opts.Listeners, "webrtc udp "+entry.pc.LocalAddr().String())
+		opts.Listeners = append(opts.Listeners, "webrtc udp "+entry.describe())
 	}
 	var node *tailnetNode
 	var peers []server.ViaSource
@@ -230,7 +334,7 @@ func main() {
 		if err != nil {
 			fatalf("%v", err)
 		}
-		opts.DialTailnet = node.ts.Dial
+		opts.DialTailnet = node.dial
 		opts.TailnetRoutes = node.subnetRoutes
 		if f.exitNode != "" {
 			opts.ExitNode = node.exitNode
@@ -249,7 +353,9 @@ func main() {
 	case 2:
 		opts.Peers = server.MergePeers(peers...)
 	}
-	logRouting(f, lan)
+	if !f.pairing {
+		logRouting(f, lan)
+	}
 
 	var manager *autocert.Manager
 	if f.acmeDomains != "" {
@@ -277,7 +383,9 @@ func main() {
 		opts.Listeners = append(opts.Listeners, "tailnet "+f.hostname+":443 ("+cert+")")
 	}
 	srv := server.New(opts)
-	log.Printf("wispproxy %s\n%s", server.Version, indent(cfg.Summary()))
+	if !f.pairing || f.verbose {
+		log.Printf("wispproxy %s\n%s", server.Version, indent(cfg.Summary()))
+	}
 
 	errc := make(chan error, 4)
 	var (
@@ -338,7 +446,7 @@ func main() {
 		}
 	}
 	if entry != nil {
-		entry.start(srv, f, errc)
+		entry.start(ctx, srv)
 	}
 	if node != nil {
 		go func() {
@@ -361,7 +469,7 @@ func main() {
 	case <-ctx.Done():
 		log.Printf("shutting down")
 	case err := <-errc:
-		log.Printf("%v", err)
+		log.Printf("error: %v", err)
 		exitCode = 1
 	}
 	stop()
@@ -376,9 +484,9 @@ func main() {
 	mu.Unlock()
 	cancel()
 	if node != nil {
-		node.ts.Close()
+		node.close()
 	}
-	os.Exit(exitCode)
+	exit(exitCode)
 }
 
 // logRouting says where destinations go and which interfaces --lan uses.
@@ -400,18 +508,22 @@ func logRouting(f *flags, lan bool) {
 	case err != nil:
 		log.Printf("warning: --lan: listing network interfaces: %v", err)
 	case len(ifaces) == 0:
-		log.Printf("warning: --lan, but this host has no LAN interface (up, multicast, not a tunnel, with a private IPv4 address) yet: /api/peers finds nothing until one comes up")
+		log.Printf("warning: --lan, but this host has no LAN interface (up, multicast, not a tunnel, with a private IPv4 address) yet: PEERS finds nothing until one comes up")
 	default:
 		names := make([]string, len(ifaces))
 		for i, iface := range ifaces {
 			names[i] = iface.String()
 		}
-		log.Printf("LAN: /api/peers browses mDNS on %s", strings.Join(names, ", "))
+		log.Printf("LAN: PEERS browses mDNS on %s", strings.Join(names, ", "))
 	}
 }
 
-// loadConfig reads --config and applies the --dev preset.
+// loadConfig reads --config and applies the --dev preset, or makes
+// --pairing's config: the pairing template alone.
 func loadConfig(f *flags) (*config.Config, error) {
+	if f.pairing {
+		return pairingConfig()
+	}
 	cfg := &config.Config{Limits: config.DefaultLimits()}
 	if f.configPath != "" {
 		text, err := os.ReadFile(f.configPath)
@@ -523,5 +635,5 @@ func indent(s string) string {
 
 func fatalf(format string, args ...any) {
 	fmt.Fprintf(os.Stderr, "wispproxy: "+format+"\n", args...)
-	os.Exit(1)
+	exit(1)
 }

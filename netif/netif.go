@@ -1,6 +1,7 @@
 // Package netif lists this host's network interfaces and decides which of
-// them are its LAN: the rule the mDNS browse of /api/peers, the socket
-// extension's INTERFACES and `*`, and the WebRTC entry's link all use.
+// them are its LAN: the rule the mDNS browse of PEERS, the socket
+// extension's INTERFACES and `*`, and the WebRTC entry's link all use. It
+// also lists the addresses the WebRTC entry binds a socket to each.
 package netif
 
 import (
@@ -18,6 +19,9 @@ type Interface struct {
 	LAN bool `json:"lan"`
 	// Addrs are its addresses with their prefix lengths, without zones.
 	Addrs []netip.Prefix `json:"addrs"`
+	// Arrived marks the interface holding the local address a Wisp session
+	// came in on (INTERFACES); set by the session, never by List.
+	Arrived bool `json:"arrived,omitempty"`
 }
 
 // IPv4 lists the interface's IPv4 addresses that aren't link-local: the ones
@@ -173,4 +177,45 @@ func windowsVirtual(name string) bool {
 		}
 	}
 	return false
+}
+
+// Addrs lists every address of the host's up interfaces, loopback
+// included: the addresses the WebRTC entry binds a socket each to, so it
+// answers a page from the address the page used. Link-local IPv6 addresses
+// carry their interface's name as the zone, which a socket needs to bind
+// them.
+func Addrs() ([]netip.Addr, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var out []netip.Addr
+	for _, ifi := range ifaces {
+		if ifi.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := ifi.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip, ok := netip.AddrFromSlice(ipnet.IP)
+			if !ok {
+				continue
+			}
+			ip = ip.Unmap()
+			if ip.IsUnspecified() || ip.IsMulticast() {
+				continue
+			}
+			if ip.Is6() && (ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()) {
+				ip = ip.WithZone(ifi.Name)
+			}
+			out = append(out, ip)
+		}
+	}
+	return out, nil
 }

@@ -7,7 +7,7 @@ import (
 	"github.com/sideinstall/WISPProxy/server"
 )
 
-// lanPeers lists Apple devices found on the LAN by mDNS, for GET /api/peers
+// lanPeers lists Apple devices found on the LAN by mDNS, for PEERS
 // with --lan.
 type lanPeers struct {
 	browser *mdns.Browser

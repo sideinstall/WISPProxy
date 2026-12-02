@@ -1,0 +1,41 @@
+# Allow rules for pairing mode (wispproxy --pairing): a page may pair an
+# iPhone on this host's LAN through the proxy, and nothing else. No
+# allow.tailnet or allow.internet rules: the proxy connects nowhere for the
+# page.
+#
+# Built into wispproxy unless it is built with -tags no_pairing_template,
+# and into relay-config with the cargo feature `template-pairing` (on by
+# default). --pairing uses it on its own; a config file may name it too:
+#
+#   templates = ["pairing"]
+#
+# The same rules are in the `sideinstall` template.
+
+description = "Pairing only: a TCP listener on this host's LAN for the iPhone and mDNS announcements; connects nowhere"
+
+# iOS's Settings › Privacy & Security › Developer Mode › "Pair with …" lists
+# only hosts announced over mDNS on the iPhone's network, and connects to the
+# host it picks. The page announces itself from a UDP socket and takes the
+# iPhone's connection on a TCP listener: port 50890, or one the system
+# picks. Only local addresses (private, link-local, carrier-grade NAT and the
+# tailnet, loopback) may connect in or send in: no `from` list.
+[[allow.listen]]
+protocols = ["tcp"]
+address = "0.0.0.0/0"
+ports = ["0", "50890"]
+
+[[allow.listen]]
+protocols = ["tcp"]
+address = "::/0"
+ports = ["0", "50890"]
+
+[[allow.listen]]
+protocols = ["udp"]
+address = "0.0.0.0/0"
+ports = ["0"]
+
+# The mDNS group the announcements go to (IPv4: the page's UDP sockets bind
+# IPv4 only).
+[[allow.udp]]
+cidr = "224.0.0.251/32"
+ports = ["5353"]

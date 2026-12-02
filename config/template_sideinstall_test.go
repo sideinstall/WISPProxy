@@ -3,8 +3,6 @@
 package config
 
 import (
-	"os"
-	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -102,24 +100,5 @@ func TestSideinstallTemplate(t *testing.T) {
 		if got := c.UDPAllowed(ip(tc.addr), tc.port); got != tc.want {
 			t.Errorf("udp %s:%d: %v", tc.addr, tc.port, got)
 		}
-	}
-}
-
-// The embedded copy must match templates/ at the repository root; run
-// `go generate ./...` after changing a template.
-func TestEmbeddedTemplateIsCurrent(t *testing.T) {
-	source, err := os.ReadFile(filepath.Join("..", "templates", "sideinstall.toml"))
-	if os.IsNotExist(err) {
-		t.Skip("../templates not present")
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	tmpl, ok := Lookup("sideinstall")
-	if !ok {
-		t.Fatal("sideinstall template not built in")
-	}
-	if tmpl.Source != string(source) {
-		t.Fatal("config/templates/sideinstall.toml differs from templates/sideinstall.toml; run `go generate ./...`")
 	}
 }

@@ -1,0 +1,51 @@
+# wispproxy on the systems it ships for: go vet and the tests, in the full
+# build and the lite one (-tags no_tailnet, what pairing mode's installer
+# runs), with the race detector where it needs no C toolchain; and the Rust
+# relay-config crate the Go config package is a port of.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  go:
+    name: go (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Vet
+        run: |
+          go vet ./...
+          go vet -tags no_tailnet ./...
+      - name: Test
+        run: go test ./...
+      - name: Test without the tailnet
+        run: go test -tags no_tailnet ./...
+      - name: Test without the templates
+        run: go test -tags "no_sideinstall_template no_pairing_template" ./config ./cmd/...
+      - name: Race
+        if: runner.os != 'Windows'
+        run: go test -race ./server ./rtc ./netif ./wisp ./config ./cmd/...
+
+  relay-config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Test
+        run: |
+          cargo test --manifest-path rust/relay-config/Cargo.toml
+          cargo test --manifest-path rust/relay-config/Cargo.toml --no-default-features

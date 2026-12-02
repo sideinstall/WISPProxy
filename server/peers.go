@@ -3,10 +3,8 @@ package server
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"net"
-	"net/http"
 	"net/netip"
 	"slices"
 	"strings"
@@ -17,7 +15,7 @@ import (
 // peersTimeout bounds one listing; an mDNS browse takes about 1.5 s.
 const peersTimeout = 5 * time.Second
 
-// Peer is one host in GET /api/peers.
+// Peer is one host in PEERS.
 type Peer struct {
 	// IP is the host's IPv4 address.
 	IP netip.Addr `json:"ip"`
@@ -31,7 +29,7 @@ type Peer struct {
 	Via string `json:"via,omitempty"`
 }
 
-// PeerSource lists hosts the relay can see, for GET /api/peers.
+// PeerSource lists hosts the relay can see, for PEERS.
 type PeerSource interface {
 	// Source names where the list comes from: "tailnet" (the relay's own
 	// tailnet node), "mdns" (a browse of the LAN), "self" (a relay that
@@ -96,7 +94,7 @@ func (m merged) Peers(ctx context.Context) ([]Peer, error) {
 	return all, nil
 }
 
-// PeerList is the body of GET /api/peers.
+// PeerList is the body of PEERS.
 type PeerList struct {
 	// Source is the PeerSource's, or "none" without one.
 	Source string `json:"source"`
@@ -147,35 +145,6 @@ func (s *Server) Peers(ctx context.Context) PeerList {
 		return cmp.Or(cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)), a.IP.Compare(b.IP))
 	})
 	return out
-}
-
-func (s *Server) handlePeers(w http.ResponseWriter, r *http.Request) {
-	s.cors(w, r)
-	// Stricter than /api/status: the list maps out the network behind the relay.
-	if origin := r.Header.Get("Origin"); !s.cfg.OriginAllowed(origin) {
-		s.logf("refused /api/peers from origin %q (%s); add it to [access] allowed_origins", origin, s.clientAddr(r))
-		http.Error(w, "origin not allowed", http.StatusForbidden)
-		return
-	}
-	switch r.Method {
-	case http.MethodGet, http.MethodHead:
-	case http.MethodOptions:
-		w.Header().Set("Access-Control-Allow-Methods", "GET")
-		w.WriteHeader(http.StatusNoContent)
-		return
-	default:
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), peersTimeout)
-	defer cancel()
-	list := s.Peers(ctx)
-	if list.Error != "" {
-		s.vlogf("peers from %s: %s", list.Source, list.Error)
-	}
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(list)
 }
 
 // hostAddrs lists the relay's own addresses: the host's interfaces and its

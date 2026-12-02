@@ -1,0 +1,48 @@
+# A release for each v* tag: scripts/build.sh builds every asset on a Mac
+# (Go cross-compiles the Linux and Windows ones with CGO off; lipo makes the
+# universal macOS one), and they are attached with their SHA256SUMS:
+#   wispproxy-linux-x86_64, -linux-aarch64, -macos, -windows-x86_64.exe
+#   wispproxy-lite-*   the same without the tailnet (-tags no_tailnet): pairing mode, run by install.sh
+# The tag must match the version the proxy reports (server.Version).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Check the version
+        run: |
+          version="$(go run ./cmd/wispproxy --version)"
+          if [ "$version" != "wispproxy ${GITHUB_REF_NAME#v}" ]; then
+            echo "tag $GITHUB_REF_NAME, but the proxy says: $version" >&2
+            exit 1
+          fi
+      - name: Test
+        run: |
+          go test ./...
+          go test -tags no_tailnet ./...
+      - name: Build
+        run: sh scripts/build.sh
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        # A release made by hand from a local scripts/build.sh gets these
+        # builds instead of failing.
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* \
+              --title "wispproxy $GITHUB_REF_NAME" --generate-notes --verify-tag
+          fi

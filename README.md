@@ -10,6 +10,9 @@ Pages can also listen for connections and send UDP (multicast too) through it
 with the [socket extension](#socket-extension), which is how Sideinstall Web
 pairs an iPhone when the proxy is on the iPhone's Wi-Fi, and reach it on the
 LAN without a certificate over the [WebRTC entry](#webrtc-entry---rtc).
+[Pairing mode](#pairing-mode---pairing) (`--pairing`, or no arguments at
+all) is just that, in place of the old pairing helper: a small download that
+lets a page pair an iPhone on this computer's Wi-Fi and connects nowhere.
 
 A config file decides which pages may connect and which destinations they may
 reach. **Nothing is allowed by default.** The built-in `sideinstall` template
@@ -18,15 +21,18 @@ needs.
 
 - [Tailnet, LAN and exit: three switches](#tailnet-lan-and-exit-three-switches)
 - [Which setup gives a certificate Safari trusts](#which-setup-gives-a-certificate-safari-trusts)
-- [Install](#install)
+- [Install](#install): [release builds](#release-builds), [pairing mode's installer](#pairing-modes-installer), [from source](#from-source)
 - [Config file](#config-file)
 - [Deploy](#deploy): [VPS](#on-a-vps), [behind a reverse proxy](#behind-a-reverse-proxy), [on the iPhone's LAN](#on-the-iphones-lan---lan), [tailnet](#on-a-tailnet), [systemd](#systemd)
 - [Local development (`--dev`)](#local-development---dev)
 - [Socket extension](#socket-extension)
 - [WebRTC entry (`--rtc`)](#webrtc-entry---rtc)
+- [Pairing mode (`--pairing`)](#pairing-mode---pairing)
+- [Relay information: PEERS and STATUS](#relay-information-peers-and-status)
 - [HTTP endpoints](#http-endpoints)
 - [Protocol details](#protocol-details)
 - [Security notes](#security-notes)
+- [Swift relay](#swift-relay)
 - [Development](#development)
 
 ## Tailnet, LAN and exit: three switches
@@ -36,8 +42,8 @@ them changes the allow rules: every destination still needs one.
 
 | Switch | What it does |
 |---|---|
-| `--tailnet` | The proxy joins your tailnet as a node of its own. It serves `wss://<hostname>.<tailnet>.ts.net/wisp/` with Tailscale's certificate, lists tailnet peers in [`/api/peers`](#http-endpoints), and dials what the tailnet owns through that node: tailnet addresses (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and the subnet routes other nodes advertise (the node accepts them). |
-| `--lan` | This host's own LAN is used: `/api/peers` lists Apple devices found on it with mDNS. It changes no dialing, and serves nothing by itself: pages reach the proxy through `--listen`, `--tls-cert`, `--acme`, `--tailnet` or `--rtc`. `--dev` turns it on. |
+| `--tailnet` | The proxy joins your tailnet as a node of its own. It serves `wss://<hostname>.<tailnet>.ts.net/wisp/` with Tailscale's certificate, lists tailnet peers in [PEERS](#relay-information-peers-and-status), and dials what the tailnet owns through that node: tailnet addresses (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`) and the subnet routes other nodes advertise (the node accepts them). |
+| `--lan` | This host's own LAN is used: PEERS lists Apple devices found on it with mDNS. It changes no dialing, and serves nothing by itself: pages reach the proxy through `--listen`, `--tls-cert`, `--acme`, `--tailnet` or `--rtc`. `--dev` turns it on. |
 | exit | Where everything the tailnet doesn't own leaves from: other addresses (an iPhone on a LAN) and the internet hosts of `allow.internet`. By default this host itself (the local exit). `--exit-node <name or Tailscale IP>` (needs `--tailnet`) sends it out of a Tailscale exit node instead; while that node is offline or unknown, those connections are refused, never sent from this host. |
 
 Without `--tailnet`, everything is dialed from this host. Host names are
@@ -45,16 +51,18 @@ always resolved by the proxy and checked to be public before they are dialed
 through the exit.
 
 For [Sideinstall Web](https://github.com/sideinstall/SideInstall), three
-setups. Pairing works in each of them when the proxy's host is on the
-iPhone's Wi-Fi (same L2 network): the page announces itself over mDNS and
-takes the iPhone's connection through the [socket extension](#socket-extension),
-with the `sideinstall` template's rules.
+setups, and a fourth for pairing alone. Pairing works in each of them when
+the proxy's host is on the iPhone's Wi-Fi (same L2 network): the page
+announces itself over mDNS and takes the iPhone's connection through the
+[socket extension](#socket-extension), with the `sideinstall` (or `pairing`)
+template's rules.
 
 | Setup | Flags | Safari connects to | Installing |
 |---|---|---|---|
 | Tailnet only | `--tailnet` | `wss://<hostname>.<tailnet>.ts.net/wisp/` (Tailscale's certificate), through the Tailscale app on the iPhone | Works: the proxy reaches the iPhone over the tailnet |
 | LAN only | `--lan` and `--rtc :8791` (or a listener with a certificate Safari trusts: `--tls-cert/--tls-key`, `--acme`, or `--listen` behind a TLS reverse proxy) | The [WebRTC entry](#webrtc-entry---rtc), with the link the proxy prints | Works if the proxy reaches the iPhone directly (no NAT between them) |
 | Both | `--tailnet --lan` | `wss://<hostname>.<tailnet>.ts.net/wisp/`, through the Tailscale app | Works over the tailnet |
+| Pairing only | `--pairing` (or no arguments: double-click it) on any computer on the iPhone's Wi-Fi | Its [WebRTC entry](#pairing-mode---pairing), for pairing only, beside the page's own connection (any setup above, or another relay) | Not through it: it connects nowhere |
 
 The two with `--tailnet` can add `--exit-node` to send what the tailnet
 doesn't own (Apple's and the anisette servers' hosts, LAN addresses) out of a
@@ -81,6 +89,43 @@ Listeners can be combined, for example `--listen 127.0.0.1:8790 --tailnet`.
 
 ## Install
 
+### Release builds
+
+Each [release](https://github.com/sideinstall/WISPProxy/releases/latest)
+has static builds (no install, no dependencies) and their `SHA256SUMS`:
+
+| Asset | For |
+|---|---|
+| `wispproxy-linux-x86_64`, `wispproxy-linux-aarch64` | Linux (also WSL1, or a Raspberry Pi with a 64-bit system), statically linked |
+| `wispproxy-macos` | macOS, universal (Apple silicon and Intel) |
+| `wispproxy-windows-x86_64.exe` | Windows 10 and 11 (ARM ones run it emulated) |
+| `wispproxy-lite-*` | The same four without the tailnet (built with `-tags no_tailnet`): about 10 MB instead of 24 MB. Everything but `--tailnet` and `--exit-node`, which say "not in this build". Made for [pairing mode](#pairing-mode---pairing) |
+
+The builds are unsigned. On Windows, SmartScreen may say "Windows protected
+your PC": More info, then Run anyway. A macOS build downloaded with a browser
+is quarantined: `xattr -d com.apple.quarantine wispproxy-macos` (one fetched
+with `curl` isn't).
+
+### Pairing mode's installer
+
+[`install.sh`](install.sh) downloads the lite build for this machine (Linux
+x86_64 or aarch64, macOS) from the latest release into `$TMPDIR`, checks it
+against the release's `SHA256SUMS`, and runs it with `--pairing`. Nothing is
+installed. It replaces the pairing helper's `helper.sh`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sideinstall/WISPProxy/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/sideinstall/WISPProxy/main/install.sh | sh -s -- --rtc :50892
+```
+
+Options after `sh -s --` go to wispproxy, after `--pairing`. A site that
+publishes Sideinstall Web serves a copy as `relay.sh` with its own address
+in the `# published-site` line (SideInstall's `scripts/publish-site.sh` fills
+it in), so the QR code opens that site; `$SIW_SITE` overrides it. On
+Windows, download `wispproxy-lite-windows-x86_64.exe` and double-click it.
+
+### From source
+
 Go 1.27.4 or newer (with the default `GOTOOLCHAIN=auto`, an older Go
 downloads the right toolchain itself).
 
@@ -92,11 +137,16 @@ go build -o wispproxy ./cmd/wispproxy
 
 Cross-compile for a Raspberry Pi or a VPS with
 `GOOS=linux GOARCH=arm64 go build -o wispproxy ./cmd/wispproxy`.
+[`scripts/build.sh`](scripts/build.sh) builds the release assets into
+`dist/` (the macOS one only on a Mac, for `lipo`).
 
-Builds without the `sideinstall` template:
-`go build -tags no_sideinstall_template ./cmd/wispproxy`. A config that names
-it then fails to load ("template `sideinstall` isn't built into this relay")
-instead of quietly allowing nothing.
+Build tags leave parts out:
+
+| Tag | Leaves out |
+|---|---|
+| `no_tailnet` | tsnet: `--tailnet` and `--exit-node` fail with "not in this build". The lite builds |
+| `no_sideinstall_template` | The `sideinstall` template. A config that names it then fails to load ("template `sideinstall` isn't built into this relay") instead of quietly allowing nothing |
+| `no_pairing_template` | The `pairing` template, and so `--pairing` |
 
 ```
 wispproxy --help                         # all flags
@@ -231,7 +281,7 @@ use HTTP/1.1 to wispproxy.
 ### On the iPhone's LAN (`--lan`)
 
 A Linux box, VM (with bridged networking) or Mac on the iPhone's Wi-Fi, with
-internet. `--lan` lists the iPhone in `/api/peers`; the `sideinstall`
+internet. `--lan` lists the iPhone in PEERS; the `sideinstall`
 template's [socket extension](#socket-extension) rules let the page pair
 through the proxy. The simplest way in for Safari is the
 [WebRTC entry](#webrtc-entry---rtc), which needs no certificate:
@@ -273,7 +323,8 @@ ports = ["49152-65535"]
 
 Installing works when the proxy reaches the iPhone without NAT in between;
 pairing only when the proxy is on the iPhone's own Wi-Fi, where the page's
-mDNS announcements reach the iPhone.
+mDNS announcements reach the iPhone. For pairing alone, beside a proxy
+somewhere else, [pairing mode](#pairing-mode---pairing) is enough.
 
 ### On a tailnet
 
@@ -306,7 +357,7 @@ wispproxy --config wispproxy.toml --tailnet --hostname wisp --exit-node home-rou
 The exit node must offer to be one (`tailscale set --advertise-exit-node`,
 approved in the admin console). While it is offline or unknown, those
 connections fail as unreachable and the log says why; they never fall back to
-the host. `/api/status` reports it under `exit`.
+the host. STATUS (and `/api/status`) report it under `exit`.
 
 The node name appears in public Certificate Transparency logs; don't use a
 name that identifies you. The state directory holds the node's keys and
@@ -331,7 +382,7 @@ TS_AUTHKEY=tskey-auth-... wispproxy --config wispproxy.toml \
   --tailnet --hostname wisp --lan --state-dir /var/lib/wispproxy/tsnet
 ```
 
-`/api/peers` then lists tailnet peers and the LAN's Apple devices together.
+PEERS then lists tailnet peers and the LAN's Apple devices together.
 
 ### systemd
 
@@ -412,9 +463,13 @@ full contract.
   out of every LAN interface), the TTL and multicast loopback, and joins
   groups.
 - **INTERFACES** (`0xF4`): the host's interfaces as JSON, each marked `lan`
-  or not by the rule `/api/peers`' mDNS browse uses (up, multicast, not
-  loopback, point-to-point, a tunnel or a virtual bridge, with a private
-  IPv4 address).
+  or not by the rule PEERS' mDNS browse uses (up, multicast, not loopback,
+  point-to-point, a tunnel or a virtual bridge, with a private IPv4
+  address). `"arrived": true` marks the one holding the local address the
+  session came in on: the address the page's WebRTC checks went to, or the
+  WebSocket's local address. None for a session through the tailnet node or
+  a reverse proxy on loopback. A page that announces itself for pairing uses
+  that interface, or every `lan` one when none is marked.
 - **Rules.** `allow.listen` rules say which local addresses (`address`, a
   CIDR) and ports (`"0"`: the system picks) a page may bind, for which
   `protocols` (`tcp`, `udp`; default both), and `from` where connections and
@@ -431,10 +486,11 @@ full contract.
   each), counted with `max_streams`. Everything a session opened closes
   with it.
 
-For Sideinstall Web's pairing, the `sideinstall` template allows a TCP
-listener on port 50890 or one the system picks (IPv4 and IPv6) and an IPv4
-UDP socket on a port the system picks that may send to the mDNS group
-(`224.0.0.251`, port 5353), all from local addresses only.
+For Sideinstall Web's pairing, the `sideinstall` template (and the
+`pairing` template, which has nothing else) allows a TCP listener on port
+50890 or one the system picks (IPv4 and IPv6) and an IPv4 UDP socket on a
+port the system picks that may send to the mDNS group (`224.0.0.251`, port
+5353), all from local addresses only.
 iOS's Settings › Privacy & Security › Developer Mode › "Pair with …" lists
 the hosts announced over mDNS on the iPhone's network and connects to the
 one picked: the page announces itself through the proxy and takes that
@@ -457,6 +513,15 @@ address, and prints a link and its QR code at startup:
 https://sideinstall.github.io/#/settings?relay=192.0.2.10:8791&rtc=<ufrag>.<password>.<fingerprint>
 ```
 
+- **One socket per address.** With no address in `--rtc` (`:8791`, or an
+  unspecified one such as `0.0.0.0:8791`), the proxy binds a UDP socket on
+  each address of this host's up interfaces (link-local IPv6 ones with their
+  zone, loopback included), all on that port, and looks again every 30
+  seconds: a new address gets a socket, a gone one loses it, and the link is
+  printed again when its addresses change. So the proxy answers a page from
+  the address the page used, and the session knows which one that was
+  (INTERFACES' [`arrived`](#socket-extension)). `--rtc 192.0.2.10:8791`
+  binds that address alone.
 - `relay` lists the IPv4 addresses of the proxy's LAN interfaces (or the
   address `--rtc` names) with the port. With `--tailnet` the tailnet node
   answers on its IPv4 too, and the link is printed again with that address
@@ -466,36 +531,139 @@ https://sideinstall.github.io/#/settings?relay=192.0.2.10:8791&rtc=<ufrag>.<pass
   kept in `--rtc-state` (default `<user config dir>/wispproxy/rtc.json`,
   mode 0600), so a link keeps working across restarts. `--rtc-rotate` makes
   new ones; links printed before stop working.
-- `--site <url>` sets the page the link opens (default
-  `https://sideinstall.github.io/`). `--rtc-from <cidrs>` limits whose checks
-  are answered (default: local addresses).
+- `--link settings` (the default) opens the page's settings, which take the
+  proxy as the page's connection; `--link pair` opens its pairing page
+  (`#/devices?pair&relay=…&rtc=…`), which uses the proxy for pairing only,
+  beside its own connection.
+- `--site <url>` sets the page the link opens. Without it: `$SIW_SITE`; on
+  Windows, the site the exe was downloaded from (the browser writes it in
+  the file's Zone.Identifier as ReferrerUrl; a download straight from
+  GitHub doesn't count); else `https://sideinstall.github.io/`.
+  `--rtc-from <cidrs>` limits whose checks are answered (default: local
+  addresses).
 
 The page builds the proxy's offer from the link (ICE-lite, the proxy as the
 DTLS server), answers it, and opens a pre-negotiated data channel (id 0).
-The proxy never sees that answer, as with the
-[pairing helper](https://github.com/sideinstall/PairingHelper): it answers
-the STUN checks signed with its password, runs DTLS and SCTP
-([pion](https://github.com/pion)), and then the same Wisp v2 session a
-WebSocket gets, with the same rules, limits and logs; there is no `Origin`
-to check. Several pages can be connected at once. `/api/status` reports
-`"rtc":{"port":8791}`, never the link's secrets.
+The proxy needn't see that answer, as with the
+[pairing helper](https://github.com/sideinstall/PairingHelper) (unless its
+host lets nothing in, below): it answers the STUN checks signed with its
+password, runs DTLS and SCTP ([pion](https://github.com/pion)), and then
+the same Wisp v2 session a WebSocket gets, with the same rules, limits and
+logs; there is no `Origin` to check. Several pages can be connected at
+once. STATUS reports `"rtc":{"port":8791}`, never the link's secrets.
+
+**When the proxy's host lets nothing in.** A host firewall that drops
+incoming UDP (Windows Defender Firewall after its prompt was declined, say)
+keeps the page's checks out. After a few seconds without a connection the
+page shows its answer, one line starting with `siw-answer:` (and a QR
+code). Paste the line into the proxy's window and press Enter: the proxy
+resolves the page's candidates (browsers show `<uuid>.local` mDNS names,
+looked up with a one-shot query on its LAN interfaces), sends each one five
+signed STUN checks from its sockets, which lets the page's own checks in
+as replies, and for two minutes requires the page's DTLS certificate to
+match the answer's fingerprint. Answers are read from standard input when
+it is a terminal or a pipe (a service's `/dev/null` is left alone); the log
+lists the addresses knocked on, never the page's password. See
+[docs/sockets.md](docs/sockets.md), "Answer".
 
 **The link is a credential.** Anyone who has it, and reaches the port from
 an address `--rtc-from` allows, can use the proxy within its rules. Share it
 only with your own devices, and rotate it if it leaks.
 
-## HTTP endpoints
+## Pairing mode (`--pairing`)
 
-- **`/wisp/`** (also `/wisp`): the Wisp WebSocket. The `Origin` header must be
-  in `allowed_origins`, otherwise 403.
-- **`GET /api/status`**: JSON. Pages from allowed origins get a CORS header so
-  they can read it.
+A proxy that only lets a page pair an iPhone on its LAN: the old
+[pairing helper](https://github.com/sideinstall/PairingHelper)'s job, on
+the [socket extension](#socket-extension) instead of a protocol of its own.
+Run it on any computer on the iPhone's Wi-Fi (same L2 network, where
+multicast reaches the iPhone): a Linux box or VM with bridged networking, a
+Mac, a Windows PC or WSL1. WSL2 doesn't work: its NAT hides it from the
+LAN.
+
+```sh
+wispproxy --pairing
+curl -fsSL https://raw.githubusercontent.com/sideinstall/WISPProxy/main/install.sh | sh   # the same, without installing
+```
+
+On Windows, double-click `wispproxy-lite-windows-x86_64.exe`: started with
+no arguments at all, wispproxy runs `--pairing`, and on an error waits for
+Enter before its window closes. Allow it when Windows Firewall asks
+(private networks is enough).
+
+It prints what to do, a QR code and the link. Scan the QR code with the
+iPhone's camera: the page opens its pairing page and connects to the proxy
+over WebRTC. Then on the iPhone, Settings › Privacy & Security › Developer
+Mode › "Pair with …" (the name the page announces), and type the code the
+page shows. The page announces itself over mDNS through the proxy and takes
+the iPhone's connection on a TCP listener; the pairing itself (keys, the
+code) runs in the page. If the page shows a line starting with
+`siw-answer:` instead of connecting (this computer's firewall keeps it
+out), paste it into the window and press Enter
+([why](#webrtc-entry---rtc)).
+
+`--pairing` is a preset:
+
+- only the [WebRTC entry](#webrtc-entry---rtc), on UDP 50891 (the helper's
+  port) unless `--rtc` says otherwise; no WebSocket listener, no tailnet.
+  `--config`, `--dev`, `--listen`, `--tls-*`, `--acme*`, `--tailnet` and its
+  options, and `--lan` are refused with it;
+- only the built-in `pairing` template (`wispproxy --show-template
+  pairing`): TCP listeners on `0.0.0.0/0` and `::/0`, ports `0` and `50890`,
+  from local addresses; IPv4 UDP sockets on a port the system picks that
+  may send to `224.0.0.251:5353`. No `allow.tailnet` or `allow.internet`
+  rules: it connects nowhere for the page;
+- the link opens the pairing page: `#/devices?pair&relay=…&rtc=…`
+  (`--link settings` for the settings instead);
+- the WebRTC state is new on every start, unless `--rtc-state` is given:
+  each run prints a new QR code, and the last run's link stops working;
+- STATUS says `"profile":"pairing"`.
+
+`--rtc-from`, `--site`, `--link`, `--rtc-state` and `-v` still apply.
+
+## Relay information: PEERS and STATUS
+
+What a page used to ask over HTTP travels in its Wisp session (extension
+`0xF1`, version 1), so it works the same over a WebSocket and over WebRTC,
+and only for a page that may use the proxy. Both are requests on stream 0
+with an empty payload, answered with JSON in the order they came. Without
+the extension listed in the client's INFO, they are ignored.
+[`docs/sockets.md`](docs/sockets.md) is the contract.
+
+- **PEERS** (`0xF5`): the hosts a page could pick as a device's address, so
+  it can offer a list instead of asking for an IP address.
 
   ```json
-  {"name":"wispproxy","version":"0.1.0","mode":"tailnet","dev":false,"lan":true,
+  {"source":"tailnet",
+   "peers":[{"ip":"100.101.102.103","name":"iphone171","os":"iOS","online":true}]}
+  ```
+
+  `source` says where the list comes from:
+
+  | `source` | When | What |
+  |---|---|---|
+  | `tailnet` | `--tailnet` | The proxy's own node's peers. `name` is the first label of the MagicDNS name, `os` and `online` are what Tailscale reports |
+  | `mdns` | `--lan` (including `--dev`) | A one-shot mDNS browse of the LAN for `_remotepairing._tcp` (iOS 17+ devices), `_remotepairing-manual-pairing._tcp` (Apple TV and Vision Pro waiting to be paired) and `_apple-mobdev2._tcp` (Wi-Fi sync). Legacy unicast queries go out of each LAN interface (up, multicast, not a tunnel or virtual, with a private IPv4 address), answers are collected for 1.5 seconds, and the result is reused for 10 seconds. Only private and carrier-grade NAT addresses; `online` is always true |
+  | `tailnet+mdns` | `--tailnet --lan` | Both lists in one, asked at the same time. Each peer has `"via":"tailnet"` or `"via":"lan"`. An address both list appears once, as the tailnet's. If one source fails, `error` names it and the other's peers are still listed |
+  | `self` | Reserved | A relay that reports only its own address, such as one inside a VPN app. wispproxy doesn't use it |
+  | `none` | Neither `--tailnet` nor `--lan`, `--lan` without `allow.tailnet` rules, or `--pairing` | Nothing to list |
+
+  `peers` has IPv4 addresses only, one entry per address, sorted by name.
+  Only addresses some `allow.tailnet` rule covers are listed, and never the
+  proxy's own. `os` is `iOS`, `tvOS`, `visionOS`, `macOS` and so on, or `""`
+  when unknown. If discovery fails, `peers` is empty and `error` says why:
+
+  ```json
+  {"source":"mdns","peers":[],"error":"no LAN interface (up, multicast-capable, not a tunnel or virtual, with a private IPv4 address)"}
+  ```
+
+- **STATUS** (`0xF6`): what the proxy is and how it is set up, never a
+  secret.
+
+  ```json
+  {"name":"wispproxy","version":"0.2.0","profile":"full","mode":"tailnet","dev":false,"lan":true,
    "rtc":{"port":8791},
    "exit":{"kind":"local"},
-   "listeners":["webrtc udp [::]:8791","tailnet wisp:443 (Tailscale certificate)"],
+   "listeners":["webrtc udp :8791 (each address of this host)","tailnet wisp:443 (Tailscale certificate)"],
    "tailnet":{"name":"wisp.example-tailnet.ts.net","ips":["100.101.102.103","fd7a:115c:a1e0::1"]},
    "connections":1,"streams":3,"templates":["sideinstall"],
    "limits":{"max_streams":256,"max_new_streams_per_second":500,"connect_timeout_ms":2000,
@@ -503,6 +671,8 @@ only with your own devices, and rotate it if it leaks.
    "uptime_secs":42}
   ```
 
+  - `profile` is `pairing` with [`--pairing`](#pairing-mode---pairing) (the
+    proxy connects nowhere for the page), `full` otherwise.
   - `mode` is `tailnet` when the proxy is a tailnet node (`--tailnet`) and
     dials what the tailnet owns through it, `direct` when it dials everything
     from the host.
@@ -514,47 +684,26 @@ only with your own devices, and rotate it if it leaks.
     `{"kind":"tailscale","node":"home-router","online":true}` with
     `--exit-node`; `online` is false while the exit node can't carry
     connections.
-- **`GET /api/peers`**: the hosts a page could connect to, so it can offer a
-  list instead of asking for an IP address.
 
-  ```json
-  {"source":"tailnet",
-   "peers":[{"ip":"100.101.102.103","name":"iphone171","os":"iOS","online":true}]}
-  ```
+## HTTP endpoints
 
-  Same access rule as the WebSocket: the `Origin` header must be in
-  `allowed_origins`, otherwise 403. This is stricter than `/api/status`,
-  because the list maps out the network behind the proxy. Allowed origins get
-  the same CORS headers as `/api/status`.
-
-  `source` says where the list comes from:
-
-  | `source` | When | What |
-  |---|---|---|
-  | `tailnet` | `--tailnet` | The proxy's own node's peers. `name` is the first label of the MagicDNS name, `os` and `online` are what Tailscale reports |
-  | `mdns` | `--lan` (including `--dev`) | A one-shot mDNS browse of the LAN for `_remotepairing._tcp` (iOS 17+ devices), `_remotepairing-manual-pairing._tcp` (Apple TV and Vision Pro waiting to be paired) and `_apple-mobdev2._tcp` (Wi-Fi sync). Legacy unicast queries go out of each LAN interface (up, multicast, not a tunnel or virtual, with a private IPv4 address), answers are collected for 1.5 seconds, and the result is reused for 10 seconds. Only private and carrier-grade NAT addresses; `online` is always true |
-  | `tailnet+mdns` | `--tailnet --lan` | Both lists in one, asked at the same time. Each peer has `"via":"tailnet"` or `"via":"lan"`. An address both list appears once, as the tailnet's. If one source fails, `error` names it and the other's peers are still listed |
-  | `self` | Reserved | A relay that reports only its own address, such as one inside a VPN app. wispproxy doesn't use it |
-  | `none` | Neither `--tailnet` nor `--lan`, or `--lan` without `allow.tailnet` rules | Nothing to list |
-
-  `peers` has IPv4 addresses only, one entry per address, sorted by name.
-  Only addresses some `allow.tailnet` rule covers are listed, and never the
-  proxy's own. `os` is `iOS`, `tvOS`, `visionOS`, `macOS` and so on, or `""`
-  when unknown. If discovery fails, the status is still 200, `peers` is
-  empty and `error` says why:
-
-  ```json
-  {"source":"mdns","peers":[],"error":"no LAN interface (up, multicast-capable, not a tunnel or virtual, with a private IPv4 address)"}
-  ```
+- **`/wisp/`** (also `/wisp`): the Wisp WebSocket. The `Origin` header must be
+  in `allowed_origins`, otherwise 403.
+- **`GET /api/status`**: STATUS's JSON, for curl; pages use
+  [STATUS](#relay-information-peers-and-status). Pages from allowed origins
+  still get a CORS header.
+- `/api/peers` is gone (404): the list maps out the network behind the
+  proxy, so it is only in a session, as PEERS.
 
 ## Protocol details
 
 - **Wisp v1.** Wisp v2 is used when the client asks for a WebSocket
   subprotocol (any one), and always over the WebRTC entry: the proxy sends
-  INFO (version 2.0, with the stream-open confirmation extension `0x05` and
-  the [socket extension](#socket-extension) `0xF0`), waits for the client's
-  INFO, then sends the initial CONTINUE. No v2 password or key
-  authentication yet.
+  INFO (version 2.0, with the stream-open confirmation extension `0x05`, the
+  [socket extension](#socket-extension) `0xF0` and the
+  [relay information](#relay-information-peers-and-status) extension
+  `0xF1`), waits for the client's INFO, then sends the initial CONTINUE. No
+  v2 password or key authentication yet.
 - **Initial CONTINUE** on stream 0: 128 packets per stream.
 - **Connect confirmation.** Once a stream's TCP connection is up, the proxy
   sends a CONTINUE for it (the v2 stream-open confirmation; a harmless extra
@@ -605,49 +754,81 @@ only with your own devices, and rotate it if it leaks.
 - The [WebRTC entry](#webrtc-entry---rtc)'s link holds its password: anyone
   with the link, from an address `--rtc-from` allows, can use the proxy
   within its rules, like a page from an allowed origin. `--rtc-rotate`
-  revokes it.
+  revokes it. In [pairing mode](#pairing-mode---pairing) the link lasts one
+  run (unless `--rtc-state`), and its rules let a page listen and announce
+  on the LAN, from and to local addresses only, and connect nowhere.
+- PEERS lists hosts behind the proxy, so it is answered only inside a
+  session (a page from an allowed origin, or one with the WebRTC link);
+  there is no `/api/peers` any more. STATUS and `/api/status` hold no
+  secrets.
+- [`install.sh`](install.sh) checks the download against the release's
+  `SHA256SUMS`, which guards against a broken or swapped download, not
+  against the release itself: both come from this repository's GitHub
+  releases over https.
 - With `--exit-node`, connections the exit node should carry are refused
   while it is down; they never leave from the host instead.
 - Traffic through the proxy is whatever the page sends; for Sideinstall Web it
   is end-to-end encrypted (TLS to Apple, encrypted device pairing).
 
+## Swift relay
+
+`swift/` holds a relay in Swift, written against the same contract
+([`docs/sockets.md`](docs/sockets.md)); see
+[`swift/README.md`](swift/README.md).
+
 ## Development
 
 ```sh
-go test ./...                                  # config, codec, mDNS parsing, routing, end-to-end server, socket extension and WebRTC tests
-go test -tags no_sideinstall_template ./...    # the build without the template
+go test ./...                                  # config, codec, mDNS parsing, routing, end-to-end server, socket extension, relay information and WebRTC tests
+go test -tags no_tailnet ./...                 # the lite build: --tailnet fails, and no tsnet package is linked
+go test -tags "no_sideinstall_template no_pairing_template" ./config ./cmd/...   # the builds without the templates
 go test -race ./...
+sh scripts/build.sh                            # the release assets, into dist/
 ```
 
+- CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs `go vet`
+  and the tests, full and `no_tailnet`, on Linux, macOS and Windows, and
+  the Rust crate's tests. A `v*` tag runs
+  [`release.yml`](.github/workflows/release.yml): the tag must match
+  `wispproxy --version`; it builds with `scripts/build.sh` on a Mac and
+  attaches the assets and `SHA256SUMS` to a release.
 - `config/` is a port of the Rust crate `relay-config` (`rust/relay-config`,
   for the future Rust relay) and must accept exactly the same files and make
   the same decisions; its tests are ported from there
-  (`cargo test --manifest-path rust/relay-config/Cargo.toml`).
+  (`cargo test --manifest-path rust/relay-config/Cargo.toml`, with
+  `--no-default-features` for the build without templates).
 - Templates are maintained in `templates/`; `config/templates/` holds the
   copies `go:embed` uses. Run `go generate ./...` after changing one (a test
   fails if the copies differ). A new template also needs a file like
-  `config/template_sideinstall.go` with its own build tag.
+  `config/template_pairing.go` with its own build tag, and a cargo feature
+  in `rust/relay-config`.
 - `interop/interop.mts` runs Sideinstall Web's TypeScript Wisp client
   (`web/src/worker/wisp-dialer.ts` in sideinstall/SideInstall) against a
   freshly built wispproxy: `node interop/interop.mts` with a SideInstall clone
   next to this one (Node 24; `WISPPROXY_BIN` to use an existing binary,
   `WISP_DIALER` for another path to the client).
-- [`docs/sockets.md`](docs/sockets.md) is the socket extension's and the
-  WebRTC entry's contract, which clients are written against.
+- [`docs/sockets.md`](docs/sockets.md) is the contract of the socket
+  extension, the relay information extension, the WebRTC entry and pairing
+  mode, which clients and relays are written against.
 - `docs/spec.zh-TW.md` is the original design (Traditional Chinese).
 
 ## Layout
 
 ```
-cmd/wispproxy/   the command: flags, listeners, ACME, tailnet (tsnet), exit node, WebRTC entry, --dev preset
+cmd/wispproxy/   the command: flags, listeners, ACME, tailnet (tsnet), exit node, WebRTC entry, --dev and --pairing presets
 config/          config file, allow rules, built-in templates
-server/          WebSocket endpoint, Wisp sessions and streams, socket extension, dial policy and routing, /api/status, /api/peers
-rtc/             WebRTC entry (--rtc): STUN, DTLS, SCTP and data channels, state file, link and QR code
-netif/           this host's interfaces and the LAN rule
-mdns/            one-shot mDNS browse of the LAN, for /api/peers with --lan
+server/          WebSocket endpoint, Wisp sessions and streams, socket extension, PEERS and STATUS, dial policy and routing, /api/status
+rtc/             WebRTC entry (--rtc): a socket per address, STUN, DTLS, SCTP and data channels, state file, link and QR code
+netif/           this host's interfaces and addresses, and the LAN rule
+mdns/            one-shot mDNS browse of the LAN, for PEERS with --lan
 wisp/            Wisp packet encoding
+templates/       the built-in templates' sources
 deploy/          systemd unit
 interop/         test against the TypeScript client
+rust/            relay-config, the Rust crate config/ is a port of
+swift/           the Swift relay
+scripts/         build.sh: the release assets
+install.sh       pairing mode's installer
 ```
 
 ## License

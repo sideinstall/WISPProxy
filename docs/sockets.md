@@ -111,9 +111,64 @@ interfaces:
 [{"name":"eth0","index":2,"lan":true,"addrs":["192.0.2.10/24","2001:db8::10/64","fe80::1/64"]}]
 ```
 
-`lan` follows the LAN rule used elsewhere (the mDNS browse of `/api/peers`):
+`lan` follows the LAN rule used elsewhere (the mDNS browse of PEERS):
 up, multicast, not loopback or point-to-point, not a tunnel or virtual
 interface by name, with a private IPv4 address. `addrs` carry no zones.
+
+`"arrived": true` marks the interface that holds the local address this
+session came in on: the address the page's WebRTC checks were sent to, or
+the local address of the WebSocket's TCP connection. At most one
+interface has it; none when that address is on no listed interface (a
+tailnet node's netstack, a reverse proxy on loopback). A page that wants
+to reach the network it came from (an mDNS announcement for the iPhone the
+page runs on) uses that interface, or every `lan` interface when none is
+marked.
+
+## Relay information (extension `0xF1`)
+
+What a page used to ask over HTTP (`/api/peers`, `/api/status`) travels in
+the Wisp session too, so it works the same over a WebSocket and over WebRTC.
+The server lists extension `0xF1` with a one-byte payload, the version `1`;
+a client that wants it lists it back with the same payload. Without it on
+both sides, these requests are ignored.
+
+| Type | Name | Direction | Stream | Payload |
+|---|---|---|---|---|
+| `0xF5` | PEERS | both | 0 | client: empty (a request); server: JSON |
+| `0xF6` | STATUS | both | 0 | client: empty (a request); server: JSON |
+
+Answers come in the order of the requests.
+
+- **PEERS**: the hosts a page could pick as a device's address.
+
+  ```json
+  {"source":"tailnet+mdns",
+   "peers":[{"ip":"100.64.0.5","name":"iphone","os":"iOS","online":true,"via":"tailnet"},
+            {"ip":"192.0.2.23","name":"iPhone","os":"iOS","online":true,"via":"lan"}]}
+  ```
+
+  `source` is `tailnet` (the proxy's own tailnet node's peers), `mdns` (a
+  one-shot Bonjour browse of the LAN for `_remotepairing._tcp`,
+  `_remotepairing-manual-pairing._tcp` and `_apple-mobdev2._tcp`, answers
+  collected for about 1.5 s and reused for 10 s), `tailnet+mdns` (both,
+  deduplicated by IP, each peer with `via`), or `none`. IPv4 only, one entry
+  per address, sorted by name; only addresses the proxy's rules would let
+  the page connect to, never the proxy's own. If discovery fails, `peers` is
+  empty and `error` says why.
+- **STATUS**: what the proxy is and how it is set up, never a secret:
+
+  ```json
+  {"name":"wispproxy","version":"0.2.0","profile":"full","mode":"tailnet",
+   "lan":true,"exit":{"kind":"tailscale","node":"exit1","online":true},
+   "tailnet":{"name":"wisp.example.ts.net","ips":["100.64.0.1"]},
+   "rtc":{"port":8791},"connections":1,"streams":3,
+   "limits":{"max_streams":256,"max_new_streams_per_second":500,"connect_timeout_ms":2000,"max_listeners":8,"max_udp_sockets":8},
+   "uptime_secs":42}
+  ```
+
+  `profile` is `pairing` for a proxy that only lets a page pair (it
+  connects nowhere for it: see "Pairing mode"), `full` otherwise. Fields a
+  proxy doesn't have are left out.
 
 ## Allow rules
 
@@ -163,18 +218,23 @@ ICE-lite and never sees the page's SDP, as the pairing helper does
   (`--rtc-state`, default the user config dir's `wispproxy/rtc.json`, JSON,
   mode 0600), so a link keeps working across restarts. `--rtc-rotate` makes
   new ones.
-- One UDP socket (`:8791` takes both families) serves every page, told apart
-  by address (RFC 7983: STUN 0-3, DTLS 20-63) and by the page's ufrag. With
-  `--tailnet` and no address in `--rtc`, the tailnet node's IPv4 answers on
-  the same port too, and the link is printed again with it once the node is
-  up.
+- One UDP socket per local address (with the unspecified address in
+  `--rtc`: every address of the up interfaces, re-read every 30 s so a new
+  address is picked up and a gone one dropped), so the proxy knows which
+  address each page reached it on and answers from that address. Pages are
+  told apart by address (RFC 7983: STUN 0-3, DTLS 20-63) and by the page's
+  ufrag. With `--tailnet` and no address in `--rtc`, the tailnet node's IPv4
+  answers on the same port too, and the link is printed again with it once
+  the node is up.
 - It prints a link and a QR code:
   `<site>#/settings?relay=<ip>:<port>,<ip>:<port>&rtc=<ufrag>.<pwd>.<fingerprint>`
   where the addresses are its `lan` interfaces' IPv4 addresses (and, with
   `--tailnet`, its tailnet IPv4) with the `--rtc` port, or the address
   `--rtc` names, and the fingerprint is the certificate's SHA-256 in
-  base64url without padding (43 characters). `--site` sets `<site>` (default
-  `https://sideinstall.github.io/`; a fragment in it is replaced).
+  base64url without padding (43 characters). `--site` sets `<site>` (a
+  fragment in it is replaced); without it, `$SIW_SITE`, then on Windows the
+  site the exe was downloaded from (its Zone.Identifier's ReferrerUrl, unless
+  that is GitHub), then `https://sideinstall.github.io/`.
 - The offer the page builds from it: `a=ice-lite`, one `m=application`
   section (`UDP/DTLS/SCTP webrtc-datachannel`), `a=setup:passive` (the proxy
   is the DTLS server), `a=sctp-port:5000`, `a=max-message-size:262144`, and
@@ -189,8 +249,9 @@ ICE-lite and never sees the page's SDP, as the pairing helper does
   were answered.
 - DTLS 1.2, the proxy the server, the extended master secret required. The
   page must present a certificate, as WebRTC requires, but it isn't checked
-  (the page's answer, with its fingerprint, never comes back: the link's
-  password is the credential; treat the link like one).
+  unless the page's answer was pasted (see "Answer"): otherwise the answer,
+  with its fingerprint, never comes back, and the link's password is the
+  credential; treat the link like one.
 - Over DTLS and SCTP, the page opens a pre-negotiated data channel, id 0,
   ordered and reliable. Each message is one Wisp packet, at most 262144
   bytes either way; binary (PPID 53) and string (51) messages alike, empty
@@ -203,5 +264,81 @@ ICE-lite and never sees the page's SDP, as the pairing helper does
   check every few seconds). When a session ends, the proxy sends an SCTP
   ABORT and a DTLS close_notify, and leaves that page's checks unanswered
   for 2 minutes, so its browser sees the connection fail.
-- `/api/status` reports `"rtc": {"port": <the --rtc port>}`, never the
-  link's secrets.
+- STATUS (and `/api/status`, for people) report `"rtc": {"port": <the --rtc
+  port>}`, never the link's secrets.
+
+## Answer (when the proxy's host lets nothing in)
+
+The entry above needs the page's checks to reach the proxy. When the
+proxy's host drops incoming UDP (a firewall that blocks what it didn't ask
+for, such as Windows Defender Firewall after its prompt was declined), they
+never do. Host firewalls let in replies to what went out, so the proxy
+knocks first: it sends checks to the page, which opens its firewall for the
+page's address, and the page's own checks get through from then on.
+
+The page shows its answer, after a few seconds without a connection, as one
+line (and as a QR code):
+
+```
+siw-answer:1.<ufrag>.<pwd>.<fingerprint>.<candidate>,<candidate>,…
+```
+
+- `ufrag`, `pwd`: the page's ICE credentials (ICE characters only: letters,
+  digits, `+` and `/`; never a dot).
+- `fingerprint`: the SHA-256 of the page's DTLS certificate, base64url
+  without padding (43 characters).
+- `candidate`: `host:port` for each of the page's UDP host candidates, IPv6
+  in brackets. A host may be an mDNS name (`<uuid>.local`): browsers hide
+  local addresses unless the page has camera or microphone access.
+
+The proxy takes the line from its standard input (the user pastes it into
+its window and presses Enter; whitespace around it is ignored, other lines
+are ignored with a note), and the Swift relay also from a QR code it scans.
+Standard input is read, a line at a time, only when it is a terminal or a
+pipe; its end just stops reading, so a service whose input is `/dev/null`
+is unaffected. Then:
+
+1. It resolves mDNS names with a one-shot mDNS query on its `lan`
+   interfaces (A and AAAA, legacy unicast with the unicast-response bit;
+   about 2 s, or a moment after every name has an address), and leaves out
+   candidates it can't resolve or that `--rtc-from` doesn't allow.
+2. From each of its WebRTC sockets whose address family matches (and
+   scope: both loopback, both link-local, or neither), it sends each
+   candidate a STUN Binding request: USERNAME `<page ufrag>:<proxy
+   ufrag>`, PRIORITY (a peer-reflexive candidate's), ICE-CONTROLLED with a
+   random tie-breaker, MESSAGE-INTEGRITY with the page's password,
+   FINGERPRINT; five times, 400 ms apart. The page answers them (and the
+   responses are ignored apart from logging); what matters is that its own
+   checks now get through, and are answered as usual.
+3. It remembers the page's fingerprint for that page ufrag for 2 minutes:
+   a DTLS handshake from a page whose checks carried that ufrag must present
+   that certificate, else it is dropped (with the answer, the proxy can check
+   what it otherwise can't).
+
+It logs what it does (the candidates, resolved or not, never the password).
+The page keeps waiting about 75 s once it has shown the answer; a new
+attempt makes a new answer.
+
+## Pairing mode
+
+A proxy that only lets a page pair an iPhone on its LAN, in place of the
+old pairing helper: `--pairing`. It is a preset:
+
+- only the WebRTC entry, on UDP 50891 unless `--rtc` says otherwise; no
+  WebSocket listener, no tailnet;
+- only the built-in `pairing` template: TCP listeners on `0.0.0.0/0` and
+  `::/0`, ports `0` and `50890`, from local addresses; IPv4 UDP sockets on
+  port `0` that may send to `224.0.0.251:5353`; no `allow.tailnet` or
+  `allow.internet`: it connects nowhere for the page;
+- STATUS `profile` is `pairing`;
+- the link opens the pairing page, not the settings:
+  `<site>#/devices?pair&relay=<ip>:<port>,…&rtc=<ufrag>.<pwd>.<fingerprint>`.
+  A page uses such a link for pairing only, beside its own connection. Any
+  proxy's link can say which with `--link pair|settings` (default
+  `settings`, `pair` with `--pairing`);
+- the WebRTC state is new on every start unless `--rtc-state` is given
+  (each run prints a new QR code, as the helper did);
+- started with no arguments at all (double-clicked on Windows), a build
+  runs `--pairing`, and on an error waits for Enter before the window
+  closes (when its input is a terminal).
+

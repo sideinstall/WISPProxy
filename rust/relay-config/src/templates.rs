@@ -12,6 +12,8 @@ pub struct Template {
 }
 
 const BUILT_IN: &[Template] = &[
+    #[cfg(feature = "template-pairing")]
+    Template { name: "pairing", source: include_str!("../../../templates/pairing.toml") },
     #[cfg(feature = "template-sideinstall")]
     Template { name: "sideinstall", source: include_str!("../../../templates/sideinstall.toml") },
 ];

@@ -1,0 +1,3382 @@
+// Sideinstall Web: a Wisp relay for an iPad, in one Swift file.
+//
+// Run it in Swift Playgrounds on an iPad that is on the iPhone's Wi-Fi:
+// paste this whole file into a new playground and run it (allow Local
+// Network access when asked). It shows a QR code: scan it with the iPhone's
+// camera, and the page opens and connects to this relay straight over the
+// LAN (WebRTC), with no certificate. Keep Swift Playgrounds in the
+// foreground while the page uses it.
+//
+// On a Mac, run WISPProxy instead (`wispproxy --pairing`, or a full relay).
+// `swift wisp-relay.swift` works there too, for development and testing.
+//
+// Two profiles: the setting just below (on a Mac, --pairing or --full).
+//
+// - Pairing only: lets a page pair an iPhone, nothing more (like WISPProxy
+//   --pairing). The page listens for the iPhone here (TCP port 50890, or
+//   one the system picks; connections from local addresses only) and
+//   announces itself through Bonjour, so Settings › Privacy & Security ›
+//   Developer Mode lists "Pair with …". It connects nowhere for the page.
+// - Full relay: also the page's Wisp relay (Settings › Connection), on this
+//   LAN only (no Tailscale): TCP to the LAN's private addresses on ports
+//   49152-65535 except 62078 (the iPhone's pairing and tunnel listeners),
+//   and to the Apple and anisette hosts of WISPProxy's sideinstall template.
+//
+// The page reaches it over WebRTC only (UDP 50891). This side is ICE-lite:
+// its offer is in the QR code (ICE ufrag and password, and the SHA-256 of
+// its certificate), the page answers and checks in, and the answer never
+// has to come back. DTLS 1.2 with this side the server, then SCTP with one
+// pre-negotiated data channel (id 0) carrying Wisp v2, with WISPProxy's
+// socket extension (0xF0) and relay information extension (0xF1): the
+// contract is WISPProxy's docs/sockets.md, and swift/README.md says where
+// this relay differs. One file, nothing but Apple's frameworks.
+//
+// When this device lets nothing in (a firewall), the page's checks never
+// arrive, and after a few seconds the page shows its answer: a line that
+// starts with siw-answer: and its QR code. Give it to the relay (on an
+// iPad: Scan answer, or paste it into the field; on a Mac: paste it into
+// the terminal): the relay sends checks to the page, which opens the way
+// for the page's own, and from then on only that page's certificate is
+// taken for it.
+
+import CoreImage
+import CryptoKit
+import Foundation
+import Network
+import dnssd
+#if canImport(PlaygroundSupport)
+import PlaygroundSupport
+import SwiftUI
+#if canImport(UIKit)
+import AVFoundation
+import UIKit
+#endif
+#endif
+
+// MARK: - Settings: change these, then run
+
+/// `.pairing`: only lets a page pair an iPhone. `.full`: also the page's
+/// Wisp relay in Settings › Connection, on this LAN only.
+let chosenProfile = Profile.pairing
+/// The UDP port the page reaches this relay on.
+let chosenPort: UInt16 = 50891
+/// Keep the QR code's link (ICE credentials and certificate) from one run to
+/// the next, in this app's settings (UserDefaults). nil: kept for `.full`
+/// (the page's main connection keeps working after a restart), new on
+/// every run for `.pairing`.
+let chosenKeepLink: Bool? = nil
+
+// MARK: - Basics
+
+enum Profile: String { case pairing, full }
+
+let relayVersion = "1.0.0"
+let queue = DispatchQueue(label: "sideinstall.wisp-relay")
+
+/// The page the link opens: --site URL, else $SIW_SITE, else the site this
+/// copy came from (a site publishing Sideinstall Web writes itself here).
+func publishedSite() -> String {
+    if let s = ProcessInfo.processInfo.environment["SIW_SITE"], s.hasPrefix("https://") || s.hasPrefix("http://") { return s }
+    return "https://sideinstall.github.io/" // published-site
+}
+
+/// Limits, as WISPProxy's defaults.
+let wispBuffer: UInt32 = 128 // packets per stream, the initial CONTINUE
+let maxStreams = 256
+let maxListeners = 8
+let maxUdpSockets = 8
+let maxNewStreamsPerSecond = 500.0
+let connectTimeout = 2.0 // seconds
+let maxPages = 32
+let readChunk = 32 * 1024 // largest DATA payload sent to the page
+
+struct Options {
+    var profile = chosenProfile
+    var port = chosenPort
+    var site = publishedSite()
+    var keepLink = chosenKeepLink
+    var stateFile: String?
+    var rotate = false
+    var verbose = false
+}
+
+let usage = """
+Usage: swift wisp-relay.swift [--pairing | --full] [options]
+
+A Wisp relay for Sideinstall Web that a page reaches over WebRTC on this
+LAN. It is made for an iPad (Swift Playgrounds); on a Mac, run WISPProxy
+(wispproxy --pairing, or a full relay): this works there for development
+and testing.
+
+  --pairing         only lets a page pair an iPhone (default)
+  --full            also the page's Wisp relay (Settings › Connection), this LAN only
+  --port N          UDP port the page connects to (default \(chosenPort))
+  --site URL        the page the link opens (default $SIW_SITE, else the site this copy came from)
+  --rtc-state FILE  keep the link's credentials in FILE (for testing)
+  --rtc-fresh       a new link this run, kept nowhere
+  --rtc-rotate      a new link this run, kept for the next ones
+  -v, --verbose     log every stream
+  -h, --help        this help
+
+The link is new on every run with --pairing, and kept (in UserDefaults) with
+--full. It holds the relay's password: treat it like one.
+
+If the page shows its answer (a line that starts with siw-answer:), paste it
+here and press Enter.
+"""
+
+func parseOptions() -> Options {
+    var o = Options()
+    #if !canImport(PlaygroundSupport)
+    var args = Array(CommandLine.arguments.dropFirst())
+    func bad(_ text: String) -> Never {
+        FileHandle.standardError.write(Data("wisp-relay: \(text)\n\n\(usage)\n".utf8))
+        exit(2)
+    }
+    func value(_ flag: String) -> String {
+        guard !args.isEmpty else { bad("\(flag) needs a value") }
+        return args.removeFirst()
+    }
+    while !args.isEmpty {
+        let arg = args.removeFirst()
+        switch arg {
+        case "--pairing": o.profile = .pairing
+        case "--full": o.profile = .full
+        case "--port":
+            guard let p = UInt16(value(arg)), p > 0 else { bad("--port takes a port number") }
+            o.port = p
+        case "--site":
+            let s = value(arg)
+            guard s.hasPrefix("https://") || s.hasPrefix("http://") else { bad("--site takes an http or https URL") }
+            o.site = s
+        case "--rtc-state":
+            o.stateFile = value(arg)
+            o.keepLink = true
+        case "--rtc-fresh": o.keepLink = false
+        case "--rtc-rotate": o.rotate = true
+        case "-v", "--verbose": o.verbose = true
+        case "-h", "--help":
+            print(usage)
+            exit(0)
+        default: bad("unknown option \(arg)")
+        }
+    }
+    #endif
+    return o
+}
+
+nonisolated(unsafe) var options = Options()
+
+// MARK: - Output
+
+/// The local time, HH:MM:SS.
+func clock() -> String {
+    var now = time(nil), t = tm()
+    localtime_r(&now, &t)
+    return String(format: "%02d:%02d:%02d", t.tm_hour, t.tm_min, t.tm_sec)
+}
+
+/// A line for the person running this (also shown in the playground).
+func say(_ text: String) {
+    print(text)
+    fflush(stdout)
+    #if canImport(PlaygroundSupport)
+    DispatchQueue.main.async {
+        screen.lines.append(text)
+        if screen.lines.count > 300 { screen.lines.removeFirst(screen.lines.count - 300) }
+    }
+    #endif
+}
+
+func log(_ text: String) { say("\(clock()) \(text)") }
+
+func vlog(_ text: String) { if options.verbose { log(text) } }
+
+// MARK: - Bytes
+
+typealias Bytes = [UInt8]
+
+extension Array where Element == UInt8 {
+    // Big-endian: STUN, DTLS, SCTP and DNS.
+    func u16(_ i: Int) -> Int { Int(self[i]) << 8 | Int(self[i + 1]) }
+    func u24(_ i: Int) -> Int { Int(self[i]) << 16 | Int(self[i + 1]) << 8 | Int(self[i + 2]) }
+    func u32(_ i: Int) -> UInt32 {
+        UInt32(self[i]) << 24 | UInt32(self[i + 1]) << 16 | UInt32(self[i + 2]) << 8 | UInt32(self[i + 3])
+    }
+    mutating func put16(_ v: Int) { append(contentsOf: [UInt8(v >> 8 & 0xff), UInt8(v & 0xff)]) }
+    mutating func put24(_ v: Int) { append(contentsOf: [UInt8(v >> 16 & 0xff), UInt8(v >> 8 & 0xff), UInt8(v & 0xff)]) }
+    mutating func put32(_ v: UInt32) {
+        append(contentsOf: [UInt8(v >> 24 & 0xff), UInt8(v >> 16 & 0xff), UInt8(v >> 8 & 0xff), UInt8(v & 0xff)])
+    }
+    mutating func pad4() { while count % 4 != 0 { append(0) } }
+    // Little-endian: Wisp.
+    func le16(_ i: Int) -> UInt16 { UInt16(self[i]) | UInt16(self[i + 1]) << 8 }
+    func le32(_ i: Int) -> UInt32 {
+        UInt32(self[i]) | UInt32(self[i + 1]) << 8 | UInt32(self[i + 2]) << 16 | UInt32(self[i + 3]) << 24
+    }
+    mutating func putLE16(_ v: UInt16) { append(contentsOf: [UInt8(v & 0xff), UInt8(v >> 8)]) }
+    mutating func putLE32(_ v: UInt32) {
+        append(contentsOf: [UInt8(v & 0xff), UInt8(v >> 8 & 0xff), UInt8(v >> 16 & 0xff), UInt8(v >> 24)])
+    }
+}
+
+func randomBytes(_ n: Int) -> Bytes {
+    var g = SystemRandomNumberGenerator()
+    return (0..<n).map { _ in UInt8.random(in: 0...255, using: &g) }
+}
+
+func randomU32() -> UInt32 { randomBytes(4).u32(0) }
+
+/// Letters and digits (ICE's ufrag and password).
+func randomToken(_ n: Int) -> String {
+    let chars = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+    var g = SystemRandomNumberGenerator()
+    return String((0..<n).map { _ in chars[Int.random(in: 0..<chars.count, using: &g)] })
+}
+
+func base64url(_ b: Bytes) -> String {
+    Data(b).base64EncodedString()
+        .replacingOccurrences(of: "+", with: "-")
+        .replacingOccurrences(of: "/", with: "_")
+        .replacingOccurrences(of: "=", with: "")
+}
+
+func crcTable(_ poly: UInt32) -> [UInt32] {
+    (0..<256).map { i -> UInt32 in
+        var c = UInt32(i)
+        for _ in 0..<8 { c = c & 1 != 0 ? poly ^ (c >> 1) : c >> 1 }
+        return c
+    }
+}
+
+let crc32Table = crcTable(0xEDB8_8320) // STUN's FINGERPRINT
+let crc32cTable = crcTable(0x82F6_3B78) // SCTP's checksum
+
+func crc(_ table: [UInt32], _ data: Bytes) -> UInt32 {
+    var c: UInt32 = ~0
+    table.withUnsafeBufferPointer { t in
+        data.withUnsafeBufferPointer { d in
+            for b in d { c = t[Int((c ^ UInt32(b)) & 0xff)] ^ (c >> 8) }
+        }
+    }
+    return ~c
+}
+
+/// Serial number arithmetic for 32-bit sequence numbers.
+func after(_ a: UInt32, _ b: UInt32) -> Bool { a != b && a &- b < 1 << 31 }
+
+/// A flag that callbacks on the relay's queue share.
+final class Flag: @unchecked Sendable { var on = false }
+
+// MARK: - Addresses
+
+/// An IP address: 4 bytes (IPv4-mapped IPv6 is taken as IPv4) or 16, and
+/// for IPv6 maybe a zone (an interface name).
+struct IP: Hashable, CustomStringConvertible {
+    let bytes: Bytes
+    var zone = ""
+
+    init(bytes: Bytes, zone: String = "") {
+        if bytes.count == 16 && bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff {
+            self.bytes = Array(bytes[12...])
+        } else {
+            self.bytes = bytes
+            self.zone = bytes.count == 16 ? zone : ""
+        }
+    }
+
+    /// An address as a page writes it: IPv6 maybe in brackets, maybe with a zone.
+    static func parse(_ text: String) -> IP? {
+        var t = text
+        if t.count > 2 && t.hasPrefix("[") && t.hasSuffix("]") { t = String(t.dropFirst().dropLast()) }
+        var zone = ""
+        if let pct = t.firstIndex(of: "%") {
+            zone = String(t[t.index(after: pct)...])
+            t = String(t[..<pct])
+            if zone.isEmpty { return nil }
+        }
+        if zone.isEmpty && !t.contains(":") {
+            var a = in_addr()
+            guard inet_pton(AF_INET, t, &a) == 1 else { return nil }
+            return IP(bytes: withUnsafeBytes(of: &a) { Bytes($0) })
+        }
+        var a6 = in6_addr()
+        guard inet_pton(AF_INET6, t, &a6) == 1 else { return nil }
+        let ip = IP(bytes: withUnsafeBytes(of: &a6) { Bytes($0) }, zone: zone)
+        return ip.isV4 && !zone.isEmpty ? nil : ip
+    }
+
+    var isV4: Bool { bytes.count == 4 }
+    var unzoned: IP { IP(bytes: bytes) }
+
+    /// Without the zone.
+    var plain: String {
+        var out = [CChar](repeating: 0, count: 64)
+        var b = bytes
+        _ = b.withUnsafeMutableBytes { inet_ntop(isV4 ? AF_INET : AF_INET6, $0.baseAddress, &out, socklen_t(out.count)) }
+        return out.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+    }
+
+    var description: String { zone.isEmpty ? plain : "\(plain)%\(zone)" }
+    /// For "address:port".
+    var hostText: String { isV4 ? description : "[\(description)]" }
+
+    var isLoopback: Bool { isV4 ? bytes[0] == 127 : bytes == Bytes(repeating: 0, count: 15) + [1] }
+    var isPrivate: Bool {
+        isV4 ? bytes[0] == 10 || (bytes[0] == 172 && bytes[1] & 0xf0 == 16) || (bytes[0] == 192 && bytes[1] == 168)
+             : bytes[0] & 0xfe == 0xfc // ULA
+    }
+    var isLinkLocal: Bool { isV4 ? bytes[0] == 169 && bytes[1] == 254 : bytes[0] == 0xfe && bytes[1] & 0xc0 == 0x80 }
+    var isCGNAT: Bool { isV4 && bytes[0] == 100 && bytes[1] & 0xc0 == 64 }
+    var isMulticast: Bool { isV4 ? bytes[0] & 0xf0 == 224 : bytes[0] == 0xff }
+    var isUnspecified: Bool { bytes.allSatisfy { $0 == 0 } }
+    /// "Local": private, link-local, carrier-grade NAT or loopback. Who may
+    /// connect in, and who may check in over WebRTC.
+    var isLocal: Bool { isPrivate || isLinkLocal || isLoopback || isCGNAT }
+
+    /// On the public internet (WISPProxy's config.IsPublicAddress): what a
+    /// host name may be dialed at, so a name can't lead back into the LAN.
+    var isPublic: Bool {
+        if isV4 { return IP.publicV4(bytes) }
+        let seg = { (i: Int) -> Int in Int(self.bytes[2 * i]) << 8 | Int(self.bytes[2 * i + 1]) }
+        if seg(0) == 0x64 && seg(1) == 0xff9b && (2...5).allSatisfy({ seg($0) == 0 }) { // NAT64
+            return IP.publicV4(Array(bytes[12...]))
+        }
+        return seg(0) & 0xe000 == 0x2000 && !(seg(0) == 0x2001 && seg(1) == 0x0db8)
+    }
+
+    static func publicV4(_ o: Bytes) -> Bool {
+        !(o[0] == 0 || o[0] == 10 || (o[0] == 172 && o[1] & 0xf0 == 16) || (o[0] == 192 && o[1] == 168) ||
+            o[0] == 127 || (o[0] == 169 && o[1] == 254) || o[0] & 0xf0 == 224 || o[0] >= 240 ||
+            (o[0] == 192 && o[1] == 0 && o[2] == 2) || (o[0] == 198 && o[1] == 51 && o[2] == 100) ||
+            (o[0] == 203 && o[1] == 0 && o[2] == 113) || (o[0] == 100 && o[1] & 0xc0 == 64) ||
+            (o[0] == 192 && o[1] == 0 && o[2] == 0) || (o[0] == 198 && o[1] & 0xfe == 18))
+    }
+
+    static let mdnsGroup = IP(bytes: [224, 0, 0, 251])
+}
+
+func ipFromSockaddr(_ sa: UnsafePointer<sockaddr>) -> IP? {
+    switch Int32(sa.pointee.sa_family) {
+    case AF_INET:
+        return sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { p in
+            var a = p.pointee.sin_addr
+            return IP(bytes: withUnsafeBytes(of: &a) { Bytes($0) })
+        }
+    case AF_INET6:
+        return sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { p in
+            var a = p.pointee.sin6_addr
+            var b = withUnsafeBytes(of: &a) { Bytes($0) }
+            if b[0] == 0xfe && b[1] & 0xc0 == 0x80 { b[2] = 0; b[3] = 0 } // the KAME scope inside link-local addresses
+            return IP(bytes: b)
+        }
+    default:
+        return nil
+    }
+}
+
+func nwHost(_ ip: IP) -> NWEndpoint.Host {
+    if ip.isV4, let a = IPv4Address(Data(ip.bytes)) { return .ipv4(a) }
+    if let a = IPv6Address(ip.description) { return .ipv6(a) }
+    return NWEndpoint.Host(ip.description)
+}
+
+/// The address and port of an endpoint; a link-local IPv6 address keeps its zone.
+func endpointIP(_ e: NWEndpoint?) -> (ip: IP, port: UInt16)? {
+    guard let e, case .hostPort(let host, let port) = e else { return nil }
+    switch host {
+    case .ipv4(let a):
+        return (IP(bytes: Bytes(a.rawValue)), port.rawValue)
+    case .ipv6(let a):
+        let ip = IP(bytes: Bytes(a.rawValue))
+        let zone = ip.isLinkLocal ? (a.interface?.name ?? "") : ""
+        return (IP(bytes: ip.bytes, zone: zone), port.rawValue)
+    case .name(let name, _):
+        return IP.parse(name).map { ($0, port.rawValue) }
+    @unknown default:
+        return nil
+    }
+}
+
+// MARK: - Interfaces
+
+/// One of the host's up, non-loopback interfaces.
+struct Iface {
+    let name: String
+    let index: Int
+    let flags: Int32
+    var addrs: [(ip: IP, prefix: Int)] = []
+
+    static let virtualPrefixes = ["lo", "utun", "tun", "tap", "tailscale", "wg", "zt", "docker", "br-", "veth", "virbr",
+                                  "awdl", "llw", "anpi", "bridge", "gif", "stf", "ipsec", "ppp", "pdp_ip"]
+
+    /// The LAN rule (WISPProxy's netif): up, multicast, not loopback or
+    /// point-to-point, not a tunnel or virtual interface by name, with a
+    /// private IPv4 address.
+    var lan: Bool {
+        flags & Int32(IFF_MULTICAST) != 0 && flags & Int32(IFF_LOOPBACK | IFF_POINTOPOINT) == 0 &&
+            !Iface.virtualPrefixes.contains(where: name.lowercased().hasPrefix) &&
+            addrs.contains { $0.ip.isV4 && $0.ip.isPrivate }
+    }
+
+    /// IPv4 addresses a host on its LAN could reach it at.
+    var ipv4: [IP] { addrs.map { $0.ip }.filter { $0.isV4 && !$0.isLinkLocal && !$0.isUnspecified && !$0.isLoopback } }
+}
+
+func prefixLength(_ mask: UnsafePointer<sockaddr>, v4: Bool) -> Int {
+    let len = Int(mask.pointee.sa_len)
+    let (offset, count) = v4 ? (4, 4) : (8, 16)
+    let raw = UnsafeRawPointer(mask)
+    var bits = 0
+    for i in 0..<count {
+        let b: UInt8 = offset + i < len ? raw.load(fromByteOffset: offset + i, as: UInt8.self) : 0
+        if b == 0xff {
+            bits += 8
+            continue
+        }
+        bits += (~b).leadingZeroBitCount
+        break
+    }
+    return bits
+}
+
+func listInterfaces() -> [Iface] {
+    var out: [Iface] = []
+    var at: [String: Int] = [:]
+    var list: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&list) == 0 else { return [] }
+    defer { freeifaddrs(list) }
+    var cursor = list
+    while let entry = cursor?.pointee {
+        defer { cursor = entry.ifa_next }
+        let flags = Int32(entry.ifa_flags)
+        guard flags & Int32(IFF_UP) != 0, flags & Int32(IFF_LOOPBACK) == 0 else { continue }
+        let name = String(cString: entry.ifa_name)
+        if at[name] == nil {
+            at[name] = out.count
+            out.append(Iface(name: name, index: Int(if_nametoindex(name)), flags: flags))
+        }
+        guard let addr = entry.ifa_addr, let ip = ipFromSockaddr(addr) else { continue }
+        let prefix = entry.ifa_netmask.map { prefixLength($0, v4: ip.isV4) } ?? (ip.isV4 ? 32 : 128)
+        if !out[at[name]!].addrs.contains(where: { $0.ip == ip }) { out[at[name]!].addrs.append((ip, prefix)) }
+    }
+    return out
+}
+
+/// Where the link points: the LAN interfaces' IPv4 addresses.
+func linkAddresses() -> [String] {
+    var out: [String] = []
+    for i in listInterfaces() where i.lan {
+        for a in i.ipv4 where !out.contains(a.description) { out.append(a.description) }
+    }
+    return out
+}
+
+/// An interface by name or by one of its IPv4 addresses: its index.
+func interfaceIndex(_ text: String) -> UInt32? {
+    let byName = if_nametoindex(text)
+    if byName != 0 { return byName }
+    if let ip = IP.parse(text), ip.isV4 {
+        for i in listInterfaces() where i.addrs.contains(where: { $0.ip == ip }) { return UInt32(i.index) }
+    }
+    return nil
+}
+
+// MARK: - Rules
+
+// The allow.internet rules of WISPProxy's templates/sideinstall.toml: the
+// hosts a full relay dials for the page. Keep them as they are there
+// (interop/swiftrelay's test compares them).
+// BEGIN allow.internet
+let internetRules: [(hosts: [String], ports: [String])] = [
+    (hosts: ["gsa.apple.com", "developerservices2.apple.com"], ports: ["443"]),
+    (hosts: ["apps.mzstatic.com"], ports: ["443"]),
+    (hosts: ["new.ani.sidestore.io", "win.ani.sidestore.io"], ports: ["443"]),
+]
+// END allow.internet
+
+/// "443" or "49152-65535".
+func portInRange(_ port: UInt16, _ range: String) -> Bool {
+    let parts = range.split(separator: "-").map { UInt16($0.trimmingCharacters(in: .whitespaces)) }
+    if parts.count == 1, let p = parts[0] { return port == p }
+    if parts.count == 2, let lo = parts[0], let hi = parts[1] { return lo <= port && port <= hi }
+    return false
+}
+
+/// A host name as WISPProxy compares them: lower case, no trailing dot,
+/// letters, digits, `-` and dots; nil if it isn't one.
+func normalizeHost(_ host: String) -> String? {
+    var h = host.trimmingCharacters(in: .whitespaces).lowercased()
+    if h.hasSuffix(".") { h.removeLast() }
+    guard !h.isEmpty, IP.parse(h) == nil, h.split(separator: ".", omittingEmptySubsequences: false).allSatisfy({ !$0.isEmpty }),
+          h.unicodeScalars.allSatisfy({ ($0.isASCII && CharacterSet.alphanumerics.contains($0)) || $0 == "-" || $0 == "." })
+    else { return nil }
+    return h
+}
+
+/// A rule's host pattern: a name, or one `*` in its leftmost label that
+/// never crosses a dot.
+func hostMatches(_ pattern: String, _ host: String) -> Bool {
+    let p = pattern.lowercased()
+    guard let dot = p.firstIndex(of: ".") else { return false }
+    let first = String(p[..<dot]), rest = String(p[p.index(after: dot)...])
+    if first == "*" { return host.count > rest.count + 1 && host.hasSuffix("." + rest) }
+    guard let hdot = host.firstIndex(of: "."), String(host[host.index(after: hdot)...]) == rest else { return false }
+    let head = String(host[..<hdot])
+    guard let star = first.firstIndex(of: "*") else { return head == first }
+    let pre = String(first[..<star]), post = String(first[first.index(after: star)...])
+    return head.count >= pre.count + post.count && head.hasPrefix(pre) && head.hasSuffix(post)
+}
+
+func internetAllowed(_ host: String, _ port: UInt16) -> Bool {
+    internetRules.contains { rule in
+        rule.ports.contains { portInRange(port, $0) } && rule.hosts.contains { hostMatches($0, host) }
+    }
+}
+
+/// The full relay's LAN rule (WISPProxy --dev's): private and carrier-grade
+/// NAT IPv4, ULA and link-local IPv6, ports 49152-65535 but not 62078
+/// (lockdownd, which this project never uses).
+func lanAllowed(_ ip: IP, _ port: UInt16) -> Bool {
+    let address = ip.isV4 ? ip.isPrivate || ip.isCGNAT : ip.isPrivate || ip.isLinkLocal
+    return address && port >= 49152 && port != 62078 && (ip.zone.isEmpty || ip.isLinkLocal)
+}
+
+/// Pairing's listener rule (both profiles): any address, ports 0 and 50890.
+let listenPorts: Set<UInt16> = [0, 50890]
+
+enum DialPlan {
+    case ip(IP), name(String), blocked(String), invalid(String)
+}
+
+func dialPlan(_ host: String, _ port: UInt16) -> DialPlan {
+    guard port != 0, !host.isEmpty else { return .invalid("no host or port") }
+    if options.profile == .pairing {
+        return .blocked("a pairing relay connects nowhere for the page (the full relay does)")
+    }
+    if let ip = IP.parse(host) {
+        return lanAllowed(ip, port) ? .ip(ip) : .blocked("only this LAN's private addresses, ports 49152-65535 but 62078, are allowed")
+    }
+    guard let name = normalizeHost(host), internetAllowed(name, port) else {
+        return .blocked("no allow.internet rule covers this host and port")
+    }
+    return .name(name)
+}
+
+/// The host's addresses for a name (getaddrinfo), or why not.
+func resolve(_ name: String) -> (ips: [IP], error: String?) {
+    var hints = addrinfo()
+    hints.ai_family = AF_UNSPEC
+    hints.ai_socktype = SOCK_STREAM
+    var res: UnsafeMutablePointer<addrinfo>?
+    let rc = getaddrinfo(name, nil, &hints, &res)
+    guard rc == 0, let first = res else { return ([], String(cString: gai_strerror(rc))) }
+    defer { freeaddrinfo(first) }
+    var out: [IP] = []
+    var p: UnsafeMutablePointer<addrinfo>? = first
+    while let ai = p {
+        if let sa = ai.pointee.ai_addr, let ip = ipFromSockaddr(sa), !out.contains(ip) { out.append(ip) }
+        p = ai.pointee.ai_next
+    }
+    return (out, nil)
+}
+
+// MARK: - WebRTC: the DTLS identity and the link's state
+
+func der(_ tag: UInt8, _ content: Bytes) -> Bytes {
+    var out: Bytes = [tag]
+    let n = content.count
+    if n < 0x80 {
+        out.append(UInt8(n))
+    } else if n < 0x100 {
+        out += [0x81, UInt8(n)]
+    } else {
+        out += [0x82, UInt8(n >> 8), UInt8(n & 0xff)]
+    }
+    return out + content
+}
+
+func derSeq(_ parts: [Bytes]) -> Bytes { der(0x30, parts.flatMap { $0 }) }
+
+/// One DER element at pos: its tag and the range of its content.
+func derElement(_ b: Bytes, _ pos: Int) -> (tag: UInt8, start: Int, end: Int)? {
+    guard pos + 2 <= b.count else { return nil }
+    var len = Int(b[pos + 1]), start = pos + 2
+    if len & 0x80 != 0 {
+        let n = len & 0x7f
+        guard (1...3).contains(n), start + n <= b.count else { return nil }
+        len = 0
+        for i in 0..<n { len = len << 8 | Int(b[start + i]) }
+        start += n
+    }
+    guard start + len <= b.count else { return nil }
+    return (b[pos], start, start + len)
+}
+
+func derChildren(_ b: Bytes, _ start: Int, _ end: Int) -> [(tag: UInt8, start: Int, end: Int)] {
+    var out: [(tag: UInt8, start: Int, end: Int)] = []
+    var pos = start
+    while pos < end, let e = derElement(b, pos), e.end <= end {
+        out.append(e)
+        pos = e.end
+    }
+    return out
+}
+
+/// The public key of an X.509 certificate, when it is ECDSA P-256.
+func p256Key(certificate der: Bytes) -> P256.Signing.PublicKey? {
+    guard let cert = derElement(der, 0), cert.tag == 0x30, let tbs = derChildren(der, cert.start, cert.end).first, tbs.tag == 0x30 else { return nil }
+    var fields = derChildren(der, tbs.start, tbs.end)
+    if fields.first?.tag == 0xa0 { fields.removeFirst() } // the version
+    // serial, signature algorithm, issuer, validity, subject, then the key
+    guard fields.count >= 6, fields[5].tag == 0x30 else { return nil }
+    let spki = derChildren(der, fields[5].start, fields[5].end)
+    guard spki.count == 2, spki[0].tag == 0x30, spki[1].tag == 0x03 else { return nil }
+    let algorithm = Data(der[spki[0].start..<spki[0].end])
+    let ecPublicKey = Data([0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01])
+    let prime256v1 = Data([0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07])
+    guard algorithm.range(of: ecPublicKey) != nil, algorithm.range(of: prime256v1) != nil,
+          spki[1].end - spki[1].start == 66, der[spki[1].start] == 0 else { return nil }
+    return try? P256.Signing.PublicKey(x963Representation: Data(der[spki[1].start + 1..<spki[1].end]))
+}
+
+/// A P-256 key and its self-signed certificate. Browsers check only that
+/// the certificate's SHA-256 matches the fingerprint in the offer (the link).
+struct Identity {
+    let key: P256.Signing.PrivateKey
+    let cert: Bytes
+    let fingerprint: Bytes
+
+    init(key: P256.Signing.PrivateKey, cert: Bytes) {
+        self.key = key
+        self.cert = cert
+        fingerprint = Bytes(SHA256.hash(data: cert))
+    }
+
+    static func fresh() -> Identity {
+        let key = P256.Signing.PrivateKey()
+        let ecdsaWithSHA256: Bytes = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02]
+        let ecPublicKey: Bytes = [0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01]
+        let prime256v1: Bytes = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+        let commonName: Bytes = [0x06, 0x03, 0x55, 0x04, 0x03]
+        let algorithm = derSeq([ecdsaWithSHA256])
+        let name = derSeq([der(0x31, derSeq([commonName, der(0x0c, Bytes("wisp-relay-swift".utf8))]))])
+        var serial = randomBytes(8)
+        serial[0] = serial[0] & 0x7f | 0x01
+        let validity = derSeq([der(0x17, Bytes("250101000000Z".utf8)), der(0x17, Bytes("491231235959Z".utf8))])
+        let publicKey = derSeq([derSeq([ecPublicKey, prime256v1]), der(0x03, [0] + Bytes(key.publicKey.x963Representation))])
+        let tbs = derSeq([der(0xa0, der(0x02, [2])), der(0x02, serial), algorithm, name, validity, name, publicKey])
+        let signature = Bytes(try! key.signature(for: Data(tbs)).derRepresentation)
+        return Identity(key: key, cert: derSeq([tbs, algorithm, der(0x03, [0] + signature)]))
+    }
+}
+
+/// What the link carries: the ICE ufrag and password, and the certificate.
+struct LinkState {
+    let ufrag: String
+    let pwd: String
+    let id: Identity
+
+    static func fresh() -> LinkState { LinkState(ufrag: randomToken(8), pwd: randomToken(24), id: .fresh()) }
+
+    var param: String { "\(ufrag).\(pwd).\(base64url(id.fingerprint))" }
+
+    /// The JSON WISPProxy's --rtc-state uses: ufrag, pwd, key (PKCS #8
+    /// PEM) and cert (PEM).
+    var json: Data {
+        let cert = Data(id.cert).base64EncodedString(options: [.lineLength64Characters, .endLineWithLineFeed])
+        let fields = ["ufrag": ufrag, "pwd": pwd, "key": id.key.pemRepresentation,
+                      "cert": "-----BEGIN CERTIFICATE-----\n\(cert)\n-----END CERTIFICATE-----\n"]
+        return (try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys])) ?? Data()
+    }
+
+    init(ufrag: String, pwd: String, id: Identity) {
+        self.ufrag = ufrag
+        self.pwd = pwd
+        self.id = id
+    }
+
+    init?(json: Data) {
+        guard let f = (try? JSONSerialization.jsonObject(with: json)) as? [String: String],
+              let ufrag = f["ufrag"], let pwd = f["pwd"], let keyPem = f["key"], let certPem = f["cert"],
+              ufrag.count >= 4, ufrag.count <= 32, pwd.count >= 22, pwd.count <= 64,
+              (ufrag + pwd).allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }),
+              let key = try? P256.Signing.PrivateKey(pemRepresentation: keyPem) else { return nil }
+        let body = certPem.split(separator: "\n").filter { !$0.hasPrefix("-----") }.joined()
+        guard let cert = Data(base64Encoded: body, options: .ignoreUnknownCharacters), !cert.isEmpty,
+              cert.range(of: key.publicKey.x963Representation) != nil else { return nil } // the key's certificate
+        self.init(ufrag: ufrag, pwd: pwd, id: Identity(key: key, cert: Bytes(cert)))
+    }
+}
+
+let stateDefaultsKey = "wisp-relay-swift.rtc-state"
+
+/// The link's state: kept in UserDefaults (or --rtc-state's file) when
+/// asked, otherwise new.
+func linkState() -> LinkState {
+    let keep = options.keepLink ?? (options.profile == .full)
+    guard keep else { return .fresh() }
+    if !options.rotate {
+        if let file = options.stateFile {
+            if let data = FileManager.default.contents(atPath: file) {
+                if let s = LinkState(json: data) { return s }
+                log("Can't read the link's state in \(file); making a new link.")
+            }
+        } else if let data = UserDefaults.standard.data(forKey: stateDefaultsKey) {
+            if let s = LinkState(json: data) { return s }
+            log("The saved link's state is unreadable; making a new link.")
+        }
+    }
+    let s = LinkState.fresh()
+    if let file = options.stateFile {
+        let url = URL(fileURLWithPath: file)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        if !FileManager.default.createFile(atPath: file, contents: s.json, attributes: [.posixPermissions: 0o600]) {
+            log("Can't write the link's state to \(file): the link is new on every run.")
+        }
+    } else {
+        UserDefaults.standard.set(s.json, forKey: stateDefaultsKey)
+        UserDefaults.standard.synchronize()
+    }
+    return s
+}
+
+// MARK: - WebRTC: ICE-lite (STUN)
+
+let stunMagic: Bytes = [0x21, 0x12, 0xA4, 0x42]
+
+/// RFC 7983: STUN starts with 0–3, DTLS with 20–63.
+func isStun(_ p: Bytes) -> Bool { p.count >= 20 && p[0] < 4 && Array(p[4..<8]) == stunMagic }
+
+struct StunCheck {
+    let remoteUfrag: String
+    let nominated: Bool
+    let response: Bytes
+}
+
+func stunAttribute(_ m: inout Bytes, _ type: Int, _ value: Bytes) {
+    m.put16(type)
+    m.put16(value.count)
+    m += value
+    m.pad4()
+}
+
+func setStunLength(_ m: inout Bytes, extra: Int) {
+    let len = m.count - 20 + extra
+    m[2] = UInt8(len >> 8)
+    m[3] = UInt8(len & 0xff)
+}
+
+/// Checks a binding request against our credentials and builds the answer:
+/// USERNAME "<our ufrag>:<the page's>", MESSAGE-INTEGRITY with our password,
+/// and FINGERPRINT if there is one.
+func stunAnswer(_ p: Bytes, ufrag: String, pwd: String, from: NWEndpoint) -> StunCheck? {
+    guard isStun(p), p.u16(0) == 0x0001 else { return nil }
+    let len = p.u16(2)
+    guard len % 4 == 0, 20 + len <= p.count else { return nil }
+    let msg = Array(p[0..<20 + len])
+    var username: String?, integrity: (Int, Bytes)?, fingerprint: (Int, Bytes)?, nominated = false
+    var pos = 20
+    while pos + 4 <= msg.count {
+        let type = msg.u16(pos), alen = msg.u16(pos + 2)
+        guard pos + 4 + alen <= msg.count else { return nil }
+        let value = Array(msg[pos + 4..<pos + 4 + alen])
+        if integrity == nil {
+            if type == 0x0006 { username = String(bytes: value, encoding: .utf8) }
+            if type == 0x0025 { nominated = true }
+            if type == 0x0008 { integrity = (pos, value) }
+        } else if type == 0x8028 {
+            fingerprint = (pos, value)
+        }
+        pos += 4 + (alen + 3) / 4 * 4
+    }
+    guard let parts = username?.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false), parts.count == 2,
+          parts[0] == ufrag, !parts[1].isEmpty, let (at, mac) = integrity, mac.count == 20 else { return nil }
+    if let (fat, value) = fingerprint {
+        guard value.count == 4, value.u32(0) == crc(crc32Table, Array(msg[0..<fat])) ^ 0x5354_554e else { return nil }
+    }
+    var signed = Array(msg[0..<at])
+    setStunLength(&signed, extra: 24)
+    let key = SymmetricKey(data: Bytes(pwd.utf8))
+    guard HMAC<Insecure.SHA1>.isValidAuthenticationCode(mac, authenticating: signed, using: key) else { return nil }
+
+    // A binding success with the address we saw.
+    var m: Bytes = [0x01, 0x01, 0, 0] + stunMagic + Array(msg[8..<20])
+    guard let (ip, port) = endpointIP(from) else { return nil }
+    var xored: Bytes = [0, ip.isV4 ? 1 : 2]
+    xored.put16(Int(port) ^ 0x2112)
+    let mask = stunMagic + Array(msg[8..<20])
+    xored += zip(ip.bytes, mask).map { $0 ^ $1 }
+    stunAttribute(&m, 0x0020, xored)
+    setStunLength(&m, extra: 24)
+    stunAttribute(&m, 0x0008, Bytes(HMAC<Insecure.SHA1>.authenticationCode(for: m, using: key)))
+    setStunLength(&m, extra: 8)
+    var crcValue = Bytes()
+    crcValue.put32(crc(crc32Table, m) ^ 0x5354_554e)
+    stunAttribute(&m, 0x8028, crcValue)
+    return StunCheck(remoteUfrag: String(parts[1]), nominated: nominated, response: m)
+}
+
+/// A check to the page (a knock): USERNAME "<page ufrag>:<our ufrag>",
+/// PRIORITY, ICE-CONTROLLED, MESSAGE-INTEGRITY with the page's password,
+/// FINGERPRINT. Returns it and its transaction ID.
+func stunKnock(pageUfrag: String, pagePwd: String, ufrag: String, tieBreaker: Bytes) -> (Bytes, Bytes) {
+    let tx = randomBytes(12)
+    var m: Bytes = [0x00, 0x01, 0, 0] + stunMagic + tx
+    stunAttribute(&m, 0x0006, Bytes("\(pageUfrag):\(ufrag)".utf8))
+    var priority = Bytes()
+    priority.put32(2_130_706_431) // a host candidate's
+    stunAttribute(&m, 0x0024, priority)
+    stunAttribute(&m, 0x8029, tieBreaker) // ICE-CONTROLLED: the page controls
+    setStunLength(&m, extra: 24)
+    let key = SymmetricKey(data: Bytes(pagePwd.utf8))
+    stunAttribute(&m, 0x0008, Bytes(HMAC<Insecure.SHA1>.authenticationCode(for: m, using: key)))
+    setStunLength(&m, extra: 8)
+    var crcValue = Bytes()
+    crcValue.put32(crc(crc32Table, m) ^ 0x5354_554e)
+    stunAttribute(&m, 0x8028, crcValue)
+    return (m, tx)
+}
+
+// MARK: - WebRTC: DTLS 1.2 server
+
+/// The TLS 1.2 PRF with SHA-256.
+func prf(_ secret: Bytes, _ label: String, _ seed: Bytes, _ n: Int) -> Bytes {
+    let key = SymmetricKey(data: secret)
+    let labelSeed = Bytes(label.utf8) + seed
+    func h(_ d: Bytes) -> Bytes { Bytes(HMAC<SHA256>.authenticationCode(for: d, using: key)) }
+    var a = h(labelSeed), out = Bytes()
+    while out.count < n {
+        out += h(a + labelSeed)
+        a = h(a)
+    }
+    return Array(out.prefix(n))
+}
+
+enum DtlsEvent {
+    case send(Bytes), connected, data(Bytes), closed(String)
+}
+
+/// Just what a browser's WebRTC client needs: ECDHE-ECDSA-AES128-GCM-SHA256
+/// on P-256, the extended master secret when offered. It asks for the
+/// page's certificate (WebRTC clients always have one) and checks its
+/// CertificateVerify when it is ECDSA P-256; the certificate must be the one
+/// the page's answer named, when there is one (requiredFingerprint).
+final class Dtls {
+    enum Stage { case hello, keyExchange, certificateVerify, finished, connected, closed }
+    let version: Bytes = [0xfe, 0xfd]
+    let id: Identity
+    var stage = Stage.hello
+    var clientRandom = Bytes(repeating: 0, count: 32)
+    let serverRandom = randomBytes(32)
+    var transcript = Bytes()
+    var secret: P256.KeyAgreement.PrivateKey?
+    var extendedMasterSecret = false
+    var master = Bytes()
+    var clientKey: SymmetricKey?, serverKey: SymmetricKey?
+    var clientIV = Bytes(), serverIV = Bytes()
+    var seq: [UInt64] = [0, 0]
+    var clientSeq = 0, serverSeq = 0
+    var partial: (kind: UInt8, seq: Int, body: Bytes, have: [Bool])?
+    var flight = Bytes()
+    /// The page's certificate (DER), and whether its CertificateVerify checked out.
+    var clientCert: Bytes?
+    var clientCertVerified = false
+    /// The SHA-256 the page's certificate must have, if its answer named one.
+    var requiredFingerprint: () -> Bytes? = { nil }
+
+    init(id: Identity) { self.id = id }
+
+    func handle(_ d: Bytes) -> [DtlsEvent] {
+        var events: [DtlsEvent] = []
+        var repeatFlight = false
+        var pos = 0
+        while pos + 13 <= d.count && stage != .closed {
+            let kind = d[pos], epoch = d.u16(pos + 3), seq8 = Array(d[pos + 3..<pos + 11]), len = d.u16(pos + 11)
+            guard pos + 13 + len <= d.count else { break }
+            let body = Array(d[pos + 13..<pos + 13 + len])
+            pos += 13 + len
+            var plain: Bytes
+            if epoch == 0 {
+                plain = body
+            } else if epoch == 1, let p = open(kind, seq8, body) {
+                plain = p
+            } else {
+                continue // not ours, or damaged: drop it
+            }
+            switch kind {
+            case 22: onHandshake(plain, &events, &repeatFlight)
+            case 21:
+                if plain.count >= 2 && (plain[0] == 2 || plain[1] == 0) {
+                    stage = .closed
+                    events.append(.closed("the browser ended DTLS (alert \(plain[1]))"))
+                }
+            case 23 where epoch == 1 && stage == .connected:
+                events.append(.data(plain))
+            default:
+                break
+            }
+        }
+        if repeatFlight && !flight.isEmpty && stage != .closed { events.append(.send(flight)) }
+        return events
+    }
+
+    func fail(_ events: inout [DtlsEvent], _ alert: UInt8, _ why: String) {
+        events.append(.send(serverKey != nil ? seal(21, [2, alert]) : plainRecord(21, [2, alert])))
+        stage = .closed
+        events.append(.closed(why))
+    }
+
+    func onHandshake(_ r: Bytes, _ events: inout [DtlsEvent], _ repeatFlight: inout Bool) {
+        var pos = 0
+        while pos + 12 <= r.count && stage != .closed {
+            let kind = r[pos], total = r.u24(pos + 1), seq = r.u16(pos + 4), offset = r.u24(pos + 6), len = r.u24(pos + 9)
+            guard pos + 12 + len <= r.count else { return }
+            let fragment = Array(r[pos + 12..<pos + 12 + len])
+            pos += 12 + len
+            if seq < clientSeq {
+                // The client didn't hear our answer to its last flight.
+                if kind == 1 || kind == 20 { repeatFlight = true }
+                continue
+            }
+            if seq > clientSeq || offset + len > total || total > 16 * 1024 { continue }
+            var complete: Bytes?
+            if offset == 0 && len == total {
+                complete = fragment
+            } else {
+                if partial == nil { partial = (kind, seq, Bytes(repeating: 0, count: total), Array(repeating: false, count: total)) }
+                guard var p = partial, p.kind == kind, p.seq == seq, p.body.count == total else { continue }
+                p.body.replaceSubrange(offset..<offset + len, with: fragment)
+                for i in offset..<offset + len { p.have[i] = true }
+                partial = p
+                if p.have.allSatisfy({ $0 }) {
+                    complete = p.body
+                    partial = nil
+                }
+            }
+            if let body = complete {
+                clientSeq += 1
+                onMessage(kind, seq, body, &events)
+            }
+        }
+    }
+
+    func message(_ kind: UInt8, _ seq: Int, _ body: Bytes) -> Bytes {
+        var m: Bytes = [kind]
+        m.put24(body.count)
+        m.put16(seq)
+        m += [0, 0, 0]
+        m.put24(body.count)
+        return m + body
+    }
+
+    func onMessage(_ kind: UInt8, _ seq: Int, _ body: Bytes, _ events: inout [DtlsEvent]) {
+        let msg = message(kind, seq, body)
+        switch (stage, kind) {
+        case (.hello, 1):
+            guard let hello = parseClientHello(body) else {
+                return fail(&events, 40, "the browser offered no cipher suite this relay has")
+            }
+            transcript += msg
+            serverFlight(random: hello.random, ems: hello.ems, srtp: hello.srtp)
+            events.append(.send(flight))
+            stage = .keyExchange
+        case (.keyExchange, 11): // the page's certificate, which CertificateRequest asked for
+            transcript += msg
+            guard let list = parseCertificateList(body) else { return fail(&events, 50, "a malformed Certificate") }
+            clientCert = list
+        case (.keyExchange, 16):
+            transcript += msg
+            guard deriveKeys(body) else { return fail(&events, 47, "bad ClientKeyExchange") }
+            stage = clientCert == nil ? .finished : .certificateVerify
+        case (.certificateVerify, 15): // signed over everything up to here
+            clientCertVerified = verifyClientSignature(body)
+            transcript += msg
+            stage = .finished
+        case (.finished, 20):
+            let expected = prf(master, "client finished", Bytes(SHA256.hash(data: transcript)), 12)
+            guard body == expected else { return fail(&events, 51, "the browser's Finished didn't match") }
+            if let required = requiredFingerprint() {
+                guard let cert = clientCert, Bytes(SHA256.hash(data: cert)) == required, clientCertVerified else {
+                    return fail(&events, 42, "its DTLS certificate isn't the one its answer named")
+                }
+            }
+            transcript += msg
+            let verify = prf(master, "server finished", Bytes(SHA256.hash(data: transcript)), 12)
+            let finished = message(20, serverSeq, verify)
+            serverSeq += 1
+            flight = plainRecord(20, [1]) + seal(22, finished)
+            events.append(.send(flight))
+            stage = .connected
+            events.append(.connected)
+        default:
+            fail(&events, 10, "unexpected DTLS handshake message")
+        }
+    }
+
+    func parseClientHello(_ b: Bytes) -> (random: Bytes, ems: Bool, srtp: Bytes?)? {
+        guard b.count >= 35 else { return nil }
+        let random = Array(b[2..<34])
+        var pos = 34
+        func skip8() -> Bool {
+            guard pos < b.count else { return false }
+            pos += 1 + Int(b[pos])
+            return pos <= b.count
+        }
+        guard skip8(), skip8(), pos + 2 <= b.count else { return nil } // session id, cookie
+        let n = b.u16(pos)
+        guard pos + 2 + n <= b.count else { return nil }
+        let suites = Array(b[pos + 2..<pos + 2 + n])
+        guard stride(from: 0, to: suites.count - 1, by: 2).contains(where: { suites[$0] == 0xc0 && suites[$0 + 1] == 0x2b }) else { return nil }
+        pos += 2 + n
+        guard skip8() else { return nil } // compression
+        var ems = false, srtp: Bytes?
+        if pos + 2 <= b.count {
+            let end = min(b.count, pos + 2 + b.u16(pos))
+            pos += 2
+            while pos + 4 <= end {
+                let type = b.u16(pos), len = b.u16(pos + 2)
+                guard pos + 4 + len <= end else { break }
+                if type == 0x0017 { ems = true }
+                if type == 0x000e && len >= 4 { srtp = [b[pos + 6], b[pos + 7]] } // answering keeps every browser happy
+                pos += 4 + len
+            }
+        }
+        return (random, ems, srtp)
+    }
+
+    func serverFlight(random: Bytes, ems: Bool, srtp: Bytes?) {
+        clientRandom = random
+        extendedMasterSecret = ems
+        var ext = Bytes()
+        func add(_ type: Int, _ data: Bytes) {
+            ext.put16(type)
+            ext.put16(data.count)
+            ext += data
+        }
+        add(0xff01, [0]) // renegotiation_info
+        if ems { add(0x0017, []) }
+        add(0x000b, [1, 0]) // uncompressed points
+        if let p = srtp { add(0x000e, [0, 2, p[0], p[1], 0]) }
+        var hello = version + serverRandom + [0, 0xc0, 0x2b, 0]
+        // CertificateRequest: RSA or ECDSA certificates; ECDSA P-256 SHA-256,
+        // RSA-PSS and RSA PKCS #1 SHA-256 signatures; any issuer.
+        let certificateRequest: Bytes = [2, 1, 64, 0, 6, 4, 3, 8, 4, 4, 1, 0, 0]
+        hello.put16(ext.count)
+        hello += ext
+
+        var certificate = Bytes()
+        certificate.put24(id.cert.count + 3)
+        certificate.put24(id.cert.count)
+        certificate += id.cert
+
+        let ephemeral = P256.KeyAgreement.PrivateKey()
+        secret = ephemeral
+        let point = Bytes(ephemeral.publicKey.x963Representation)
+        let params: Bytes = [3, 0, 23, UInt8(point.count)] + point
+        let signature = Bytes(try! id.key.signature(for: Data(clientRandom + serverRandom + params)).derRepresentation)
+        var keyExchange = params + [4, 3]
+        keyExchange.put16(signature.count)
+        keyExchange += signature
+
+        flight = []
+        for (kind, body) in [(UInt8(2), hello), (11, certificate), (12, keyExchange), (13, certificateRequest), (14, [])] {
+            let m = message(kind, serverSeq, body)
+            serverSeq += 1
+            transcript += m
+            flight += plainRecord(22, m)
+        }
+    }
+
+    /// The first (the page's own) certificate of a Certificate message;
+    /// nil for a malformed one, [] for none.
+    func parseCertificateList(_ b: Bytes) -> Bytes?? {
+        guard b.count >= 3, 3 + b.u24(0) <= b.count else { return nil }
+        if b.u24(0) == 0 { return .some(nil) }
+        guard b.count >= 6, 6 + b.u24(3) <= b.count, b.u24(3) > 0 else { return nil }
+        return .some(Array(b[6..<6 + b.u24(3)]))
+    }
+
+    /// CertificateVerify: ECDSA P-256 with SHA-256 over the handshake so far,
+    /// by the key in the page's certificate. Other kinds aren't checked.
+    func verifyClientSignature(_ b: Bytes) -> Bool {
+        guard b.count >= 4, b[0] == 4, b[1] == 3, 4 + b.u16(2) <= b.count, let cert = clientCert,
+              let key = p256Key(certificate: cert),
+              let signature = try? P256.Signing.ECDSASignature(derRepresentation: b[4..<4 + b.u16(2)]) else { return false }
+        return key.isValidSignature(signature, for: Data(transcript))
+    }
+
+    func deriveKeys(_ body: Bytes) -> Bool {
+        guard let n = body.first, body.count >= 1 + Int(n), let secret,
+              let theirs = try? P256.KeyAgreement.PublicKey(x963Representation: Data(body[1..<1 + Int(n)])),
+              let shared = try? secret.sharedSecretFromKeyAgreement(with: theirs) else { return false }
+        let premaster = shared.withUnsafeBytes { Bytes($0) }
+        if extendedMasterSecret {
+            master = prf(premaster, "extended master secret", Bytes(SHA256.hash(data: transcript)), 48)
+        } else {
+            master = prf(premaster, "master secret", clientRandom + serverRandom, 48)
+        }
+        let block = prf(master, "key expansion", serverRandom + clientRandom, 40)
+        clientKey = SymmetricKey(data: block[0..<16])
+        serverKey = SymmetricKey(data: block[16..<32])
+        clientIV = Array(block[32..<36])
+        serverIV = Array(block[36..<40])
+        return true
+    }
+
+    func header(_ kind: UInt8, _ seq8: Bytes, _ len: Int) -> Bytes {
+        var h = [kind] + version + seq8
+        h.put16(len)
+        return h
+    }
+
+    func nextSeq8(_ epoch: Int) -> Bytes {
+        let n = seq[epoch]
+        seq[epoch] += 1
+        var s = Bytes()
+        s.put16(epoch)
+        for shift in stride(from: 40, through: 0, by: -8) { s.append(UInt8(n >> UInt64(shift) & 0xff)) }
+        return s
+    }
+
+    func plainRecord(_ kind: UInt8, _ body: Bytes) -> Bytes {
+        header(kind, nextSeq8(0), body.count) + body
+    }
+
+    /// Epoch 1: AES-128-GCM, the record's epoch and sequence number as the explicit nonce.
+    func seal(_ kind: UInt8, _ plain: Bytes) -> Bytes {
+        let seq8 = nextSeq8(1)
+        var aad = seq8 + [kind] + version
+        aad.put16(plain.count)
+        let box = try! AES.GCM.seal(plain, using: serverKey!, nonce: try! AES.GCM.Nonce(data: serverIV + seq8), authenticating: aad)
+        let payload = seq8 + Bytes(box.ciphertext) + Bytes(box.tag)
+        return header(kind, seq8, payload.count) + payload
+    }
+
+    func open(_ kind: UInt8, _ seq8: Bytes, _ body: Bytes) -> Bytes? {
+        guard let clientKey, body.count >= 24 else { return nil }
+        let ciphertext = Array(body[8..<body.count - 16]), tag = Array(body[(body.count - 16)...])
+        var aad = seq8 + [kind] + version
+        aad.put16(ciphertext.count)
+        guard let nonce = try? AES.GCM.Nonce(data: clientIV + Array(body[0..<8])),
+              let box = try? AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag),
+              let plain = try? AES.GCM.open(box, using: clientKey, authenticating: aad) else { return nil }
+        return Bytes(plain)
+    }
+
+    func send(_ data: Bytes) -> Bytes? { stage == .connected ? seal(23, data) : nil }
+
+    func closeNotify() -> Bytes? {
+        defer { stage = .closed }
+        return stage == .connected ? seal(21, [1, 0]) : nil
+    }
+}
+
+// MARK: - WebRTC: SCTP, one reliable ordered channel
+
+enum SctpEvent {
+    case send(Bytes), open, message(Bytes), closed(String)
+}
+
+/// The server side of an association with the one pre-negotiated channel
+/// (id 0): no DCEP, every message delivered in TSN order. Each message is
+/// one Wisp packet, at most 262144 bytes, fragmented into chunks.
+final class Sctp {
+    enum State { case listen, established, closed }
+    struct Outgoing {
+        let tsn: UInt32
+        let chunk: Bytes
+        var sent: Date
+        var tries: Int
+        var acked: Bool
+    }
+    var state = State.listen
+    var ports: Bytes = [0x13, 0x88, 0x13, 0x88]
+    var myTag: UInt32 = 0, peerTag: UInt32 = 0
+    var cookie = Bytes(), initAck = Bytes()
+    var nextTSN: UInt32 = 0, ssn = 0
+    var peerCum: UInt32 = 0
+    var early: [UInt32: (flags: UInt8, ppid: UInt32, data: Bytes)] = [:]
+    var messageBuffer = Bytes()
+    var oversized = false
+    var peerWindow: UInt32 = 0
+    var unacked: [Outgoing] = [] // in TSN order
+    var queued: [(tsn: UInt32, chunk: Bytes)] = []
+    var queuedHead = 0
+    var queuedBytes = 0, inFlightBytes = 0
+    let maxPayload = 1100, maxPacket = 1200, ourWindow: UInt32 = 1 << 20, rto = 1.0
+    let maxInFlight = 512 * 1024, maxMessage = 262_144
+
+    /// What waits to reach the page: the channel's buffered amount.
+    var bufferedBytes: Int { queuedBytes + inFlightBytes }
+
+    func chunk(_ type: UInt8, _ flags: UInt8, _ value: Bytes) -> Bytes {
+        var c: Bytes = [type, flags]
+        c.put16(4 + value.count)
+        c += value
+        c.pad4()
+        return c
+    }
+
+    func packet(_ chunks: Bytes) -> Bytes {
+        var p = ports
+        p.put32(peerTag)
+        p += [0, 0, 0, 0] + chunks
+        let sum = crc(crc32cTable, p)
+        // Least significant byte first (RFC 9260 appendix A).
+        p[8] = UInt8(sum & 0xff); p[9] = UInt8(sum >> 8 & 0xff); p[10] = UInt8(sum >> 16 & 0xff); p[11] = UInt8(sum >> 24)
+        return p
+    }
+
+    func handle(_ p: Bytes) -> [SctpEvent] {
+        var events: [SctpEvent] = []
+        guard p.count >= 16, state != .closed else { return events }
+        var copy = p
+        copy[8...11] = [0, 0, 0, 0]
+        let sum = crc(crc32cTable, copy)
+        guard p[8] == UInt8(sum & 0xff), p[9] == UInt8(sum >> 8 & 0xff), p[10] == UInt8(sum >> 16 & 0xff), p[11] == UInt8(sum >> 24) else { return events }
+        let tag = p.u32(4)
+        var replies = Bytes(), gotData = false
+        var pos = 12
+        while pos + 4 <= p.count {
+            let type = p[pos], flags = p[pos + 1], len = p.u16(pos + 2)
+            guard len >= 4, pos + len <= p.count else { break }
+            let value = Array(p[pos + 4..<pos + len])
+            pos += (len + 3) / 4 * 4
+            if type == 1 { // INIT comes alone
+                if tag == 0 { onInit(p, value, &events) }
+                return events
+            }
+            guard tag == myTag, myTag != 0 else { return events }
+            switch type {
+            case 10 where value == cookie: // COOKIE ECHO
+                replies += chunk(11, 0, [])
+                if state == .listen {
+                    state = .established
+                    events.append(.open)
+                }
+            case 0 where state == .established && value.count > 12: // DATA
+                gotData = true
+                onData(flags, value.u32(0), value.u32(8), Array(value[12...]), &events)
+            case 3 where value.count >= 12: // SACK
+                onSack(value)
+            case 4: // HEARTBEAT
+                replies += chunk(5, 0, value)
+            case 192 where value.count >= 4: // FORWARD TSN
+                let cum = value.u32(0)
+                if after(cum, peerCum) {
+                    peerCum = cum
+                    early = early.filter { after($0.key, cum) }
+                    messageBuffer = []
+                    deliver(&events)
+                }
+                gotData = true
+            case 6: // ABORT
+                state = .closed
+                events.append(.closed("the browser aborted the association"))
+                return events
+            case 7: // SHUTDOWN
+                events.append(.send(packet(chunk(8, 0, []))))
+                state = .closed
+                events.append(.closed("the page closed the connection"))
+                return events
+            case 14, 130: // SHUTDOWN COMPLETE; RE-CONFIG (a stream reset: the channel closed)
+                state = .closed
+                events.append(.closed("the page closed the channel"))
+                return events
+            default:
+                break
+            }
+        }
+        if gotData { replies += sack() }
+        if !replies.isEmpty { events.append(.send(packet(replies))) }
+        events += flush()
+        return events
+    }
+
+    func onInit(_ p: Bytes, _ v: Bytes, _ events: inout [SctpEvent]) {
+        guard v.count >= 16 else { return }
+        let initiateTag = v.u32(0)
+        guard initiateTag != 0 else { return }
+        if state == .listen && initiateTag == peerTag && !initAck.isEmpty {
+            events.append(.send(initAck)) // the browser didn't hear us: same answer
+            return
+        }
+        guard state == .listen else { return }
+        ports = [p[2], p[3], p[0], p[1]]
+        peerTag = initiateTag
+        peerWindow = v.u32(4)
+        peerCum = v.u32(12) &- 1
+        repeat { myTag = randomU32() } while myTag == 0
+        nextTSN = randomU32()
+        cookie = randomBytes(16)
+        var value = Bytes()
+        value.put32(myTag)
+        value.put32(ourWindow)
+        value.put16(0xffff) // outbound streams
+        value.put16(0xffff) // inbound streams
+        value.put32(nextTSN)
+        value.put16(7) // state cookie
+        value.put16(4 + cookie.count)
+        value += cookie
+        initAck = packet(chunk(2, 0, value))
+        events.append(.send(initAck))
+    }
+
+    func onSack(_ v: Bytes) {
+        let cum = v.u32(0)
+        peerWindow = v.u32(4)
+        var done = 0
+        while done < unacked.count && !after(unacked[done].tsn, cum) {
+            if !unacked[done].acked { inFlightBytes -= unacked[done].chunk.count }
+            done += 1
+        }
+        unacked.removeFirst(done)
+        // Gap ack blocks: received, not to be sent again.
+        guard let first = unacked.first?.tsn else { return }
+        let gaps = v.u16(8)
+        for g in 0..<gaps where 12 + g * 4 + 4 <= v.count {
+            let start = cum &+ UInt32(v.u16(12 + g * 4)), end = cum &+ UInt32(v.u16(14 + g * 4))
+            var tsn = start
+            while !after(tsn, end) {
+                let i = Int(tsn &- first)
+                if i >= 0 && i < unacked.count && !unacked[i].acked {
+                    unacked[i].acked = true
+                    inFlightBytes -= unacked[i].chunk.count
+                }
+                tsn = tsn &+ 1
+            }
+        }
+    }
+
+    func onData(_ flags: UInt8, _ tsn: UInt32, _ ppid: UInt32, _ data: Bytes, _ events: inout [SctpEvent]) {
+        guard after(tsn, peerCum), early.count < 4096 else { return }
+        early[tsn] = (flags, ppid, data)
+        deliver(&events)
+    }
+
+    func deliver(_ events: inout [SctpEvent]) {
+        while let d = early.removeValue(forKey: peerCum &+ 1) {
+            peerCum = peerCum &+ 1
+            if d.flags & 2 != 0 { // B
+                messageBuffer = []
+                oversized = false
+            }
+            if d.ppid != 56 && d.ppid != 57 && !oversized { messageBuffer += d.data } // 56/57: an empty message
+            if messageBuffer.count > maxMessage + 1024 { // too big for a Wisp packet: dropped
+                oversized = true
+                messageBuffer = []
+            }
+            if d.flags & 1 != 0 { // E
+                if !oversized && !messageBuffer.isEmpty { events.append(.message(messageBuffer)) }
+                messageBuffer = []
+                oversized = false
+            }
+        }
+    }
+
+    func sack() -> Bytes {
+        var gaps: [(Int, Int)] = []
+        for off in early.keys.map({ Int($0 &- peerCum) }).filter({ $0 <= 0xffff }).sorted() {
+            if let last = gaps.last, last.1 + 1 == off { gaps[gaps.count - 1].1 = off } else { gaps.append((off, off)) }
+        }
+        var v = Bytes()
+        v.put32(peerCum)
+        v.put32(ourWindow)
+        v.put16(gaps.count)
+        v.put16(0)
+        for (start, end) in gaps {
+            v.put16(start)
+            v.put16(end)
+        }
+        return chunk(3, 0, v)
+    }
+
+    /// Queues one message (binary, PPID 53) in as many chunks as it takes:
+    /// B on the first, E on the last, one stream sequence number for all.
+    func send(_ data: Bytes) -> [SctpEvent] {
+        guard state == .established, !data.isEmpty else { return [] }
+        var i = 0
+        while i < data.count {
+            let end = min(i + maxPayload, data.count)
+            var v = Bytes()
+            v.put32(nextTSN)
+            v.put16(0) // stream 0
+            v.put16(ssn)
+            v.put32(53)
+            v += data[i..<end]
+            let flags: UInt8 = (i == 0 ? 2 : 0) | (end == data.count ? 1 : 0)
+            let c = chunk(0, flags, v)
+            queued.append((nextTSN, c))
+            queuedBytes += c.count
+            nextTSN = nextTSN &+ 1
+            i = end
+        }
+        ssn = (ssn + 1) & 0xffff
+        return flush()
+    }
+
+    /// Sends what the page's window lets in, small chunks bundled.
+    func flush() -> [SctpEvent] {
+        var events: [SctpEvent] = []
+        var bundle = Bytes()
+        let now = Date()
+        while queuedHead < queued.count {
+            let q = queued[queuedHead]
+            let window = min(Int(peerWindow), maxInFlight)
+            if inFlightBytes > 0 && inFlightBytes + q.chunk.count > window { break }
+            if !bundle.isEmpty && bundle.count + q.chunk.count > maxPacket - 12 {
+                events.append(.send(packet(bundle)))
+                bundle = []
+            }
+            bundle += q.chunk
+            unacked.append(Outgoing(tsn: q.tsn, chunk: q.chunk, sent: now, tries: 1, acked: false))
+            inFlightBytes += q.chunk.count
+            queuedBytes -= q.chunk.count
+            queuedHead += 1
+        }
+        if !bundle.isEmpty { events.append(.send(packet(bundle))) }
+        if queuedHead > 256 && queuedHead * 2 > queued.count {
+            queued.removeFirst(queuedHead)
+            queuedHead = 0
+        }
+        return events
+    }
+
+    /// Resends what the browser hasn't acknowledged in time.
+    func tick() -> [SctpEvent] {
+        guard state == .established else { return [] }
+        var events: [SctpEvent] = []
+        let now = Date()
+        for i in unacked.indices where !unacked[i].acked && now.timeIntervalSince(unacked[i].sent) >= rto * Double(1 << min(unacked[i].tries - 1, 3)) {
+            unacked[i].sent = now
+            unacked[i].tries += 1
+            if unacked[i].tries > 10 {
+                state = .closed
+                return [.closed("the page stopped acknowledging")]
+            }
+            events.append(.send(packet(unacked[i].chunk)))
+        }
+        return events
+    }
+
+    func abort() -> Bytes? {
+        defer { state = .closed }
+        return state == .established ? packet(chunk(6, 0, [])) : nil
+    }
+}
+
+// MARK: - WebRTC: the listener
+
+/// One page: its ICE ufrag, DTLS and SCTP, and the Wisp session on top.
+final class RtcPeer: @unchecked Sendable {
+    let ufrag: String
+    let number: Int
+    var conn: NWConnection // the page's address we answer to
+    var conns: [NWConnection] = []
+    let dtls: Dtls
+    let sctp = Sctp()
+    var session: WispSession?
+    weak var server: RtcServer?
+    let born = Date()
+    var seen = Date()
+    var writable: [() -> Void] = []
+    let remote: String
+
+    init(ufrag: String, number: Int, conn: NWConnection, id: Identity, server: RtcServer) {
+        self.ufrag = ufrag
+        self.number = number
+        self.conn = conn
+        self.server = server
+        dtls = Dtls(id: id)
+        remote = endpointIP(conn.endpoint)?.ip.description ?? "\(conn.endpoint)"
+    }
+
+    /// The local address the page reached us at (INTERFACES' "arrived").
+    var localIP: IP? { endpointIP(conn.currentPath?.localEndpoint)?.ip.unzoned }
+
+    func sendMessage(_ m: Bytes) { server?.onSctp(ufrag, sctp.send(m)) }
+
+    /// Runs f once the channel holds less than a megabyte waiting to reach the page.
+    func whenWritable(_ f: @escaping () -> Void) {
+        if sctp.bufferedBytes < 1 << 20 { f() } else { writable.append(f) }
+    }
+
+    func checkWritable() {
+        guard !writable.isEmpty, sctp.bufferedBytes < 256 * 1024 else { return }
+        let ready = writable
+        writable = []
+        for f in ready { f() }
+    }
+
+    func close(_ why: String) { server?.drop(ufrag, why) }
+}
+
+final class RtcServer: @unchecked Sendable {
+    let state: LinkState
+    let port: UInt16
+    var listener: NWListener?
+    var peers: [String: RtcPeer] = [:]
+    /// The page's ufrag for each page address ("ip#port") whose checks were answered.
+    var paths: [String: String] = [:]
+    /// Flows that carried an answered check (the others go away after a minute).
+    var checked = Set<ObjectIdentifier>()
+    var ended: [String: Date] = [:]
+    var ignoredSources = Set<String>()
+    var timer: DispatchSourceTimer?
+    var pageNumber = 0
+    /// Answers taken in the last 2 minutes, by the page's ufrag: the
+    /// certificate SHA-256 its DTLS handshake must present.
+    var answers: [String: (fingerprint: Bytes, at: Date)] = [:]
+    /// Knocks sent: transaction ID → where to.
+    var knocks: [Bytes: (to: String, at: Date)] = [:]
+    var answeredKnocks = Set<String>()
+    let tieBreaker = randomBytes(8)
+
+    init(state: LinkState, port: UInt16) {
+        self.state = state
+        self.port = port
+    }
+
+    func start(ready: @escaping @Sendable () -> Void, failed: @escaping @Sendable (String) -> Void) {
+        guard let p = NWEndpoint.Port(rawValue: port), let l = try? NWListener(using: .udp, on: p) else {
+            return failed("can't listen on UDP port \(port)")
+        }
+        let reported = Flag()
+        l.stateUpdateHandler = { [port] state in
+            switch state {
+            case .ready:
+                if !reported.on {
+                    reported.on = true
+                    ready()
+                }
+            case .failed(let error), .waiting(let error):
+                if !reported.on {
+                    reported.on = true
+                    failed("can't listen on UDP port \(port): \(error)")
+                } else {
+                    log("The WebRTC listener stopped: \(error)")
+                }
+            default:
+                break
+            }
+        }
+        l.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
+        l.start(queue: queue)
+        listener = l
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 0.2, repeating: 0.2)
+        t.setEventHandler { [weak self] in self?.tick() }
+        t.resume()
+        timer = t
+    }
+
+    /// Network.framework makes one connection per page address.
+    func accept(_ conn: NWConnection) {
+        conn.start(queue: queue)
+        receive(conn)
+        // Addresses that never pass a check go away by themselves.
+        queue.asyncAfter(deadline: .now() + 60) { [weak self] in
+            if self?.checked.contains(ObjectIdentifier(conn)) != true { conn.cancel() }
+        }
+    }
+
+    func pathKey(_ conn: NWConnection) -> String {
+        endpointIP(conn.endpoint).map { "\($0.ip)#\($0.port)" } ?? "\(conn.endpoint)"
+    }
+
+    func receive(_ conn: NWConnection) {
+        conn.receiveMessage { [weak self] data, _, _, error in
+            guard let self else { return }
+            if let data, !data.isEmpty { self.datagram(conn, Bytes(data)) }
+            if error == nil && conn.state != .cancelled { self.receive(conn) }
+        }
+    }
+
+    func datagram(_ conn: NWConnection, _ d: Bytes) {
+        if isStun(d) {
+            if d.u16(0) == 0x0101 || d.u16(0) == 0x0111 { // the page answering a knock
+                if let knock = knocks[Array(d[8..<20])], answeredKnocks.insert(knock.to).inserted {
+                    log("The page answered the knock at \(knock.to)\(d.u16(0) == 0x0111 ? " (with an error)" : "").")
+                }
+                return
+            }
+            guard let from = endpointIP(conn.endpoint)?.ip, from.isLocal else {
+                let who = endpointIP(conn.endpoint)?.ip.description ?? "\(conn.endpoint)"
+                if ignoredSources.insert(who).inserted {
+                    log("Ignored WebRTC checks from \(who): only local addresses (this LAN) may connect.")
+                }
+                return
+            }
+            guard let check = stunAnswer(d, ufrag: state.ufrag, pwd: state.pwd, from: conn.endpoint) else {
+                if ignoredSources.insert("bad \(from)").inserted {
+                    log("Ignored a WebRTC check from \(from) with other credentials (an old link?).")
+                }
+                return
+            }
+            let u = check.remoteUfrag
+            if let t = ended[u], Date().timeIntervalSince(t) < 120 { return } // that page's session is over
+            var peer = peers[u]
+            if peer == nil {
+                if peers.count >= maxPages {
+                    guard let idle = peers.values.filter({ $0.session == nil }).min(by: { $0.seen < $1.seen }) else { return }
+                    drop(idle.ufrag, "too many pages")
+                }
+                pageNumber += 1
+                let p = RtcPeer(ufrag: u, number: pageNumber, conn: conn, id: state.id, server: self)
+                p.dtls.requiredFingerprint = { [weak self] in self?.answerFingerprint(u) }
+                peers[u] = p
+                peer = p
+                vlog("Page \(p.number) checks in from \(p.remote).")
+            }
+            guard let peer else { return }
+            conn.send(content: Data(check.response), completion: .idempotent)
+            peer.seen = Date()
+            if check.nominated || peer.session == nil { peer.conn = conn }
+            if !peer.conns.contains(where: { $0 === conn }) { peer.conns.append(conn) }
+            paths[pathKey(conn)] = u
+            checked.insert(ObjectIdentifier(conn))
+            return
+        }
+        // DTLS only from addresses whose checks were answered.
+        guard (20...63).contains(d[0]), let u = paths[pathKey(conn)], let peer = peers[u] else { return }
+        peer.seen = Date()
+        peer.conn = conn
+        if !peer.conns.contains(where: { $0 === conn }) {
+            peer.conns.append(conn)
+            checked.insert(ObjectIdentifier(conn))
+        }
+        for e in peer.dtls.handle(d) {
+            switch e {
+            case .send(let r): conn.send(content: Data(r), completion: .idempotent)
+            case .connected:
+                let cert = peer.dtls.clientCert == nil ? "none" : peer.dtls.clientCertVerified ? "its signature checked" : "not checked"
+                vlog("Page \(peer.number): DTLS up (the page's certificate: \(cert)).")
+            case .data(let packet): if !onSctp(u, peer.sctp.handle(packet)) { return }
+            case .closed(let why):
+                if peer.session == nil { log("Refused page \(peer.number) (\(peer.remote)): \(why).") }
+                return drop(u, why)
+            }
+        }
+        peer.checkWritable()
+    }
+
+    /// Returns false when the peer is gone.
+    @discardableResult
+    func onSctp(_ u: String, _ events: [SctpEvent]) -> Bool {
+        for e in events {
+            guard let peer = peers[u] else { return false }
+            switch e {
+            case .send(let p):
+                if let r = peer.dtls.send(p) { peer.conn.send(content: Data(r), completion: .idempotent) }
+            case .open:
+                guard peer.session == nil else { break }
+                let session = WispSession(peer: peer)
+                peer.session = session
+                log("Page \(peer.number) connected from \(peer.remote).")
+                session.start()
+            case .message(let m):
+                peer.session?.receive(m)
+            case .closed(let why):
+                drop(u, why)
+                return false
+            }
+        }
+        return true
+    }
+
+    func tick() {
+        let now = Date()
+        for (u, peer) in peers {
+            if now.timeIntervalSince(peer.seen) > 60 {
+                drop(u, "no word from the page for a minute")
+            } else if peer.session == nil && now.timeIntervalSince(peer.born) > 30 {
+                drop(u, "no channel 30 s after the first check")
+            } else {
+                onSctp(u, peer.sctp.tick())
+            }
+        }
+        ended = ended.filter { now.timeIntervalSince($0.value) < 120 }
+        answers = answers.filter { now.timeIntervalSince($0.value.at) < 120 }
+        knocks = knocks.filter { now.timeIntervalSince($0.value.at) < 120 }
+    }
+
+    /// Ends a page's session: SCTP ABORT and DTLS close_notify, so its
+    /// browser sees the connection fail, and its checks unanswered for 2
+    /// minutes.
+    func drop(_ u: String, _ why: String) {
+        guard let peer = peers.removeValue(forKey: u) else { return }
+        ended[u] = Date()
+        if let a = peer.sctp.abort(), let r = peer.dtls.send(a) { peer.conn.send(content: Data(r), completion: .idempotent) }
+        if let r = peer.dtls.closeNotify() { peer.conn.send(content: Data(r), completion: .idempotent) }
+        if let session = peer.session {
+            session.end(why)
+        } else {
+            vlog("Page \(peer.number) went away before opening the channel (\(why)).")
+        }
+        peer.session = nil
+        peer.writable = []
+        for (k, v) in paths where v == u { paths.removeValue(forKey: k) }
+        let conns = peer.conns
+        for c in conns { checked.remove(ObjectIdentifier(c)) }
+        queue.asyncAfter(deadline: .now() + 0.5) { for c in conns { c.cancel() } }
+    }
+
+    // The page's answer: when this device lets nothing in (a firewall), the
+    // page's checks never arrive. Knocking (checks sent to the page) opens
+    // the firewall for the page's addresses; the page's own checks then get
+    // through and are answered as usual.
+
+    /// The certificate SHA-256 a page must present: the one its answer named
+    /// in the last 2 minutes.
+    func answerFingerprint(_ u: String) -> Bytes? {
+        guard let a = answers[u], Date().timeIntervalSince(a.at) < 120 else { return nil }
+        return a.fingerprint
+    }
+
+    /// Sends each of the page's candidates five checks, 400 ms apart, from
+    /// each address of the link of its family, on the WebRTC port.
+    func knock(_ answer: PageAnswer, _ targets: [(ip: IP, port: UInt16)]) {
+        answers[answer.ufrag] = (answer.fingerprint, Date())
+        let locals = (shownAddresses ?? linkAddresses()).compactMap { IP.parse($0) }
+        var flows = 0
+        for t in targets {
+            let to = "\(t.ip.hostText):\(t.port)"
+            let from = locals.filter { $0.isV4 == t.ip.isV4 }
+            if from.isEmpty {
+                log("Can't knock at \(to): the link has no \(t.ip.isV4 ? "IPv4" : "IPv6") address of this device.")
+                continue
+            }
+            for local in from {
+                knockFlow(from: local, to: t.ip, port: t.port, answer: answer)
+                flows += 1
+            }
+        }
+        if flows > 0 { log("Knocking at the page (\(flows) path\(flows == 1 ? "" : "s"), five checks each): its own checks should get through now.") }
+    }
+
+    func knockFlow(from local: IP, to remote: IP, port remotePort: UInt16, answer: PageAnswer) {
+        guard let ours = NWEndpoint.Port(rawValue: port), let theirs = NWEndpoint.Port(rawValue: remotePort) else { return }
+        let params = NWParameters.udp
+        params.allowLocalEndpointReuse = true // the listener holds the port too
+        params.requiredLocalEndpoint = .hostPort(host: nwHost(local), port: ours)
+        let conn = NWConnection(host: nwHost(remote), port: theirs, using: params)
+        let to = "\(remote.hostText):\(remotePort)"
+        conn.stateUpdateHandler = { state in
+            if case .failed(let error) = state { log("Couldn't knock at \(to) from \(local): \(error).") }
+        }
+        accept(conn) // read like the listener's flows: the page's checks may come in on it
+        for i in 0..<5 {
+            queue.asyncAfter(deadline: .now() + 0.4 * Double(i)) { [weak self] in
+                guard let self, conn.state != .cancelled else { return }
+                let (message, tx) = stunKnock(pageUfrag: answer.ufrag, pagePwd: answer.pwd, ufrag: self.state.ufrag, tieBreaker: self.tieBreaker)
+                self.knocks[tx] = (to, Date())
+                conn.send(content: Data(message), completion: .idempotent)
+            }
+        }
+    }
+
+    func shutdown() {
+        for u in Array(peers.keys) { drop(u, "the relay stopped") }
+        listener?.cancel()
+    }
+}
+
+// MARK: - The page's answer
+
+/// What the page shows when it can't reach the relay (docs/sockets.md,
+/// "Answer"): siw-answer:1.<ufrag>.<pwd>.<fingerprint>.<host:port>,…
+struct PageAnswer {
+    let ufrag: String
+    let pwd: String
+    let fingerprint: Bytes // SHA-256 of the page's DTLS certificate
+    let candidates: [(host: String, port: UInt16)]
+}
+
+/// Reads an answer line; nil and why not for one that can't be read.
+func parseAnswer(_ line: String) -> (answer: PageAnswer?, error: String?) {
+    let prefix = "siw-answer:1."
+    guard line.hasPrefix(prefix) else { return (nil, "a version of the answer this relay doesn't know") }
+    let parts = line.dropFirst(prefix.count).split(separator: ".", maxSplits: 3, omittingEmptySubsequences: false).map(String.init)
+    guard parts.count == 4 else { return (nil, "it doesn't have the ufrag, password, fingerprint and candidates") }
+    let ice = { (s: String) in s.unicodeScalars.allSatisfy { ($0.isASCII && CharacterSet.alphanumerics.contains($0)) || $0 == "+" || $0 == "/" } }
+    guard (4...256).contains(parts[0].count), (22...256).contains(parts[1].count), ice(parts[0]), ice(parts[1]) else {
+        return (nil, "its ICE credentials aren't well-formed")
+    }
+    let b64 = parts[2].replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/") + "="
+    guard parts[2].count == 43, parts[2].allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }),
+          let fp = Data(base64Encoded: b64), fp.count == 32 else { return (nil, "its fingerprint isn't 43 characters of base64url") }
+    var candidates: [(host: String, port: UInt16)] = []
+    for c in parts[3].split(separator: ",").prefix(16) {
+        let text = String(c)
+        guard let colon = text.lastIndex(of: ":"), let port = UInt16(text[text.index(after: colon)...]), port > 0 else { continue }
+        var host = String(text[..<colon])
+        if host.hasPrefix("[") && host.hasSuffix("]") { host = String(host.dropFirst().dropLast()) } else if host.contains(":") { continue }
+        if !host.isEmpty { candidates.append((host, port)) }
+    }
+    guard !candidates.isEmpty else { return (nil, "it has no candidate (host:port)") }
+    return (PageAnswer(ufrag: parts[0], pwd: parts[1], fingerprint: Bytes(fp), candidates: candidates), nil)
+}
+
+/// A one-shot Bonjour lookup of a .local name (A and AAAA), for up to 2 s.
+final class NameLookup: @unchecked Sendable {
+    nonisolated(unsafe) static var live: [Int: NameLookup] = [:]
+    nonisolated(unsafe) static var nextToken = 1
+    let token: Int
+    var ref: DNSServiceRef?
+    var found: [IP] = []
+    var done: (([IP]) -> Void)?
+
+    init(_ name: String, done: @escaping ([IP]) -> Void) {
+        token = NameLookup.nextToken
+        NameLookup.nextToken += 1
+        self.done = done
+        var ref: DNSServiceRef?
+        let err = DNSServiceGetAddrInfo(&ref, 0, 0, DNSServiceProtocol(kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6), name,
+                                        { _, flags, ifIndex, err, _, address, _, context in
+                                            NameLookup.got(Int(bitPattern: context), flags, ifIndex, err, address)
+                                        }, UnsafeMutableRawPointer(bitPattern: token))
+        guard err == DNSServiceErrorType(kDNSServiceErr_NoError), let ref else {
+            queue.async { [self] in finish() }
+            return
+        }
+        DNSServiceSetDispatchQueue(ref, queue)
+        self.ref = ref
+        NameLookup.live[token] = self
+        queue.asyncAfter(deadline: .now() + 2) { [self] in finish() }
+    }
+
+    static func got(_ token: Int, _ flags: DNSServiceFlags, _ ifIndex: UInt32, _ err: DNSServiceErrorType, _ address: UnsafePointer<sockaddr>?) {
+        guard let lookup = live[token], err == DNSServiceErrorType(kDNSServiceErr_NoError),
+              flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0, let address, var ip = ipFromSockaddr(address) else { return }
+        if !ip.isV4 && ip.isLinkLocal {
+            var name = [CChar](repeating: 0, count: Int(IF_NAMESIZE) + 1)
+            if if_indextoname(ifIndex, &name) != nil { ip = IP(bytes: ip.bytes, zone: name.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }) }
+        }
+        if !lookup.found.contains(ip) { lookup.found.append(ip) }
+        if lookup.found.count == 1 { queue.asyncAfter(deadline: .now() + 0.3) { lookup.finish() } } // the other family, if any
+    }
+
+    func finish() {
+        if let ref { DNSServiceRefDeallocate(ref) }
+        ref = nil
+        NameLookup.live.removeValue(forKey: token)
+        let d = done
+        done = nil
+        d?(found)
+    }
+}
+
+/// Takes a line that may be the page's answer (typed, pasted or scanned):
+/// resolves its candidates, keeps the local ones, and knocks.
+func takeAnswer(_ raw: String, from source: String) {
+    let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !line.isEmpty, let rtc else { return }
+    guard line.hasPrefix("siw-answer:") else {
+        log("Ignored a line from \(source): the page's answer starts with siw-answer:.")
+        return
+    }
+    let (parsed, error) = parseAnswer(line)
+    guard let answer = parsed else {
+        log("Ignored the answer from \(source): \(error ?? "it can't be read").")
+        return
+    }
+    log("Took the page's answer from \(source): \(answer.candidates.count) candidate\(answer.candidates.count == 1 ? "" : "s").")
+    var targets: [(ip: IP, port: UInt16)] = []
+    var waiting = answer.candidates.count
+    func add(_ ips: [IP], _ c: (host: String, port: UInt16), _ why: String = "didn't resolve") {
+        let shown = c.host.contains(":") ? "[\(c.host)]:\(c.port)" : "\(c.host):\(c.port)"
+        if ips.isEmpty {
+            log("  \(shown): \(why), left out.")
+        }
+        for ip in ips {
+            let resolved = ip.description == c.host ? shown : "\(shown) (\(ip))"
+            if !ip.isLocal {
+                log("  \(resolved): not a local address, left out.")
+            } else if !targets.contains(where: { $0.ip == ip && $0.port == c.port }) {
+                log("  \(resolved)")
+                targets.append((ip, c.port))
+            }
+        }
+        waiting -= 1
+        if waiting == 0 {
+            if targets.isEmpty {
+                log("Nothing in the answer to knock at.")
+            } else {
+                rtc.knock(answer, targets)
+            }
+        }
+    }
+    for c in answer.candidates {
+        if let ip = IP.parse(c.host) {
+            add([ip], c)
+        } else if c.host.lowercased().hasSuffix(".local") || c.host.lowercased().hasSuffix(".local.") {
+            _ = NameLookup(c.host) { ips in add(ips, c) }
+        } else {
+            add([], c, "not an address or a .local name")
+        }
+    }
+}
+
+#if !canImport(PlaygroundSupport)
+/// The page's answer, pasted into this window: one line each. The end of
+/// the input stops this quietly.
+func readAnswers() {
+    let reader = Thread {
+        while let line = readLine() {
+            queue.async { takeAnswer(line, from: "the terminal") }
+        }
+    }
+    reader.start()
+}
+#endif
+
+// MARK: - Wisp
+
+enum Wisp {
+    static let connect: UInt8 = 0x01, data: UInt8 = 0x02, cont: UInt8 = 0x03, close: UInt8 = 0x04, info: UInt8 = 0x05
+    static let bound: UInt8 = 0xF1, accept: UInt8 = 0xF2, sockopt: UInt8 = 0xF3, interfaces: UInt8 = 0xF4
+    static let peers: UInt8 = 0xF5, status: UInt8 = 0xF6
+    static let tcp: UInt8 = 0x01, udp: UInt8 = 0x02, listener: UInt8 = 0xF1, udpSocket: UInt8 = 0xF2
+    static let extOpenConfirm: UInt8 = 0x05, extSockets: UInt8 = 0xF0, extRelayInfo: UInt8 = 0xF1
+    static let serverBit: UInt32 = 0x8000_0000
+}
+
+enum Reason {
+    static let voluntary: UInt8 = 0x02, network: UInt8 = 0x03, incompatible: UInt8 = 0x04
+    static let invalid: UInt8 = 0x41, unreachable: UInt8 = 0x42, timeout: UInt8 = 0x43, refused: UInt8 = 0x44
+    static let blocked: UInt8 = 0x48, throttled: UInt8 = 0x49
+}
+
+func wispPacket(_ type: UInt8, _ id: UInt32, _ payload: Bytes = []) -> Bytes {
+    var b: Bytes = [type]
+    b.reserveCapacity(5 + payload.count)
+    b.putLE32(id)
+    return b + payload
+}
+
+func wispContinue(_ id: UInt32, _ credit: UInt32) -> Bytes {
+    var p = Bytes()
+    p.putLE32(credit)
+    return wispPacket(Wisp.cont, id, p)
+}
+
+func wispClose(_ id: UInt32, _ reason: UInt8) -> Bytes { wispPacket(Wisp.close, id, [reason]) }
+
+func reasonFor(_ error: NWError) -> UInt8 {
+    switch error {
+    case .posix(let code):
+        switch code {
+        case .ECONNREFUSED: return Reason.refused
+        case .ETIMEDOUT: return Reason.timeout
+        case .EHOSTUNREACH, .ENETUNREACH, .EADDRNOTAVAIL, .EHOSTDOWN, .ENETDOWN: return Reason.unreachable
+        default: return Reason.network
+        }
+    case .dns: return Reason.unreachable
+    default: return Reason.network
+    }
+}
+
+/// One Wisp session: a page's data channel and the streams on it.
+final class WispSession: @unchecked Sendable {
+    weak var peer: RtcPeer?
+    let number: Int
+    let name: String
+    var handshaken = false
+    var closing = false
+    var ended = false
+    var sockets = false
+    var relayInfo = false
+    var streams: [UInt32: WispStream] = [:]
+    var listeners = 0, udpSockets = 0, opened = 0
+    var nextServerID = Wisp.serverBit
+    var tokens = maxNewStreamsPerSecond
+    var lastFill: Date?
+
+    init(peer: RtcPeer) {
+        self.peer = peer
+        number = peer.number
+        name = "page \(peer.number)"
+    }
+
+    func send(_ packet: Bytes) {
+        guard !ended else { return }
+        peer?.sendMessage(packet)
+    }
+
+    func whenWritable(_ f: @escaping () -> Void) {
+        guard !ended, let peer else { return }
+        peer.whenWritable(f)
+    }
+
+    /// Wisp v2: the server's INFO first.
+    func start() {
+        var info: Bytes = [2, 0]
+        for (ext, data) in [(Wisp.extOpenConfirm, Bytes()), (Wisp.extSockets, [1]), (Wisp.extRelayInfo, [1])] {
+            info.append(ext)
+            info.putLE32(UInt32(data.count))
+            info += data
+        }
+        send(wispPacket(Wisp.info, 0, info))
+        queue.asyncAfter(deadline: .now() + 15) { [weak self] in
+            guard let self, !self.ended, !self.handshaken else { return }
+            self.fail("no Wisp INFO from the page in 15 s")
+        }
+    }
+
+    /// Ends the session after a moment, so a CLOSE just sent gets out.
+    func fail(_ why: String) {
+        guard !closing else { return }
+        closing = true
+        queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.peer?.close(why) }
+    }
+
+    func end(_ why: String) {
+        guard !ended else { return }
+        ended = true
+        for st in Array(streams.values) {
+            st.clientClosed = true
+            st.end(0, notify: false)
+        }
+        streams = [:]
+        log("Page \(number) disconnected (\(why); \(opened) streams opened).")
+    }
+
+    func receive(_ m: Bytes) {
+        guard !ended, !closing, m.count >= 5 else { return }
+        let type = m[0], id = m.le32(1), payload = Array(m[5...])
+        guard handshaken else { return handshake(type, payload) }
+        switch type {
+        case Wisp.connect:
+            onConnect(id, payload)
+        case Wisp.data:
+            streams[id]?.onData(payload)
+        case Wisp.close:
+            guard let st = streams.removeValue(forKey: id) else { return }
+            st.clientClosed = true
+            vlog("\(name): stream \(id) (\(st.target)) closed by the page: reason 0x\(String(payload.first ?? 0, radix: 16))")
+            st.onClientClose()
+        case Wisp.sockopt:
+            guard let st = streams[id] else { return }
+            if sockets && st is UdpStream {
+                st.onSockopt(payload)
+            } else {
+                log("Refused a SOCKOPT on stream \(id) (\(st.target)) of \(name): not a UDP socket.")
+                st.end(Reason.invalid, notify: true)
+            }
+        case Wisp.interfaces:
+            if sockets && id == 0 { send(wispPacket(Wisp.interfaces, 0, interfacesJSON(arrived: peer?.localIP))) }
+        case Wisp.peers:
+            if relayInfo && id == 0 {
+                peerBrowser.request { [weak self] json in self?.send(wispPacket(Wisp.peers, 0, json)) }
+            }
+        case Wisp.status:
+            if relayInfo && id == 0 { send(wispPacket(Wisp.status, 0, statusJSON())) }
+        default:
+            break // CONTINUE and INFO from a page mean nothing here, and other types are unknown
+        }
+    }
+
+    func handshake(_ type: UInt8, _ p: Bytes) {
+        switch type {
+        case Wisp.info:
+            var exts: [UInt8: Bytes] = [:]
+            var pos = 2
+            var ok = p.count >= 2
+            while ok && pos < p.count {
+                guard pos + 5 <= p.count else {
+                    ok = false
+                    break
+                }
+                let size = Int(p.le32(pos + 1))
+                guard size <= p.count - pos - 5 else {
+                    ok = false
+                    break
+                }
+                exts[p[pos]] = Array(p[pos + 5..<pos + 5 + size])
+                pos += 5 + size
+            }
+            guard ok else {
+                send(wispClose(0, Reason.invalid))
+                return fail("a malformed Wisp INFO")
+            }
+            guard p[0] == 2 else {
+                send(wispClose(0, Reason.incompatible))
+                return fail("the page speaks Wisp \(p[0]).\(p[1])")
+            }
+            sockets = exts[Wisp.extSockets]?.first == 1
+            relayInfo = exts[Wisp.extRelayInfo]?.first == 1
+            handshaken = true
+            send(wispContinue(0, wispBuffer))
+            vlog("\(name): Wisp v2 (socket extension \(sockets ? "on" : "off"), relay information \(relayInfo ? "on" : "off")).")
+        case Wisp.close:
+            fail("the page rejected the Wisp handshake")
+        default:
+            send(wispClose(0, Reason.invalid))
+            fail("packet type 0x\(String(type, radix: 16)) before the page's Wisp INFO")
+        }
+    }
+
+    func allowNewStream() -> Bool {
+        let now = Date()
+        if let last = lastFill { tokens = min(maxNewStreamsPerSecond, tokens + now.timeIntervalSince(last) * maxNewStreamsPerSecond) }
+        lastFill = now
+        guard tokens >= 1 else { return false }
+        tokens -= 1
+        return true
+    }
+
+    func refuse(_ id: UInt32, _ target: String, _ reason: UInt8, _ why: String) {
+        log("\(reason == Reason.blocked ? "Blocked" : "Refused") \(target) (stream \(id)) of \(name): \(why).")
+        send(wispClose(id, reason))
+    }
+
+    func onConnect(_ id: UInt32, _ p: Bytes) {
+        guard id != 0 else { return }
+        guard p.count >= 3, let host = String(bytes: p[3...], encoding: .utf8) else { return send(wispClose(id, Reason.invalid)) }
+        let type = p[0], port = p.le16(1)
+        let target = targetText(type, host, port)
+        if id & Wisp.serverBit != 0 { return refuse(id, target, Reason.invalid, "stream ID \(id) is one the relay picks") }
+        if (type == Wisp.listener || type == Wisp.udpSocket) && !sockets {
+            return refuse(id, target, Reason.invalid, "the page didn't ask for the socket extension")
+        }
+        if let old = streams[id] { // a page bug: the ID is still in use
+            return old.end(Reason.invalid, notify: true)
+        }
+        if streams.count >= maxStreams { return refuse(id, target, Reason.throttled, "\(maxStreams) streams open") }
+        if type == Wisp.listener && listeners >= maxListeners { return refuse(id, target, Reason.throttled, "\(maxListeners) listeners open") }
+        if type == Wisp.udpSocket && udpSockets >= maxUdpSockets { return refuse(id, target, Reason.throttled, "\(maxUdpSockets) UDP sockets open") }
+        if !allowNewStream() { return refuse(id, target, Reason.throttled, "too many new streams per second") }
+        switch type {
+        case Wisp.tcp:
+            switch dialPlan(host, port) {
+            case .invalid(let why): refuse(id, target, Reason.invalid, why)
+            case .blocked(let why): refuse(id, target, Reason.blocked, why)
+            case .ip(let ip):
+                let st = TcpStream(id: id, session: self, target: target)
+                adopt(st)
+                st.dial([ip], port: port, deadline: Date() + connectTimeout)
+            case .name(let name):
+                let st = TcpStream(id: id, session: self, target: target)
+                adopt(st)
+                st.dialName(name, port: port)
+            }
+        case Wisp.udp:
+            refuse(id, target, Reason.blocked, "this relay has no UDP streams")
+        case Wisp.listener:
+            let st = ListenerStream(id: id, session: self, target: target)
+            adopt(st)
+            st.open(host: host, port: port)
+        case Wisp.udpSocket:
+            let st = UdpStream(id: id, session: self, target: target)
+            adopt(st)
+            st.open(host: host, port: port)
+        default:
+            refuse(id, target, Reason.invalid, "unknown stream type \(type)")
+        }
+    }
+
+    func adopt(_ st: WispStream) {
+        streams[st.id] = st
+        opened += 1
+        if st is ListenerStream { listeners += 1 }
+        if st is UdpStream { udpSockets += 1 }
+    }
+
+    /// Drops a stream that ended from the session's books.
+    func forget(_ st: WispStream) {
+        if streams[st.id] === st { streams.removeValue(forKey: st.id) }
+        if st is ListenerStream { listeners -= 1 }
+        if st is UdpStream { udpSockets -= 1 }
+    }
+
+    /// A connection a listener took: a new stream with an ID this relay picks.
+    func accepted(_ conn: NWConnection, by listener: ListenerStream) {
+        guard let (ip, port) = endpointIP(conn.endpoint) else { return conn.cancel() }
+        let from = "\(ip.hostText):\(port)"
+        guard ip.isLocal else {
+            log("Refused a connection from \(from) to \(listener.target) of \(name): only local addresses may connect in.")
+            return conn.cancel()
+        }
+        guard !ended, !listener.ended, !listener.clientClosed else { return conn.cancel() }
+        guard streams.count < maxStreams else {
+            log("Refused a connection from \(from) to \(listener.target) of \(name): \(maxStreams) streams open.")
+            return conn.cancel()
+        }
+        var id = nextServerID
+        while streams[id] != nil { id = id &+ 1 == 0 ? Wisp.serverBit : id &+ 1 }
+        nextServerID = id &+ 1 == 0 ? Wisp.serverBit : id &+ 1
+        let st = TcpStream(id: id, session: self, target: "tcp from \(from) (listener \(listener.id))")
+        streams[id] = st
+        opened += 1
+        log("\(from) connected to port \(listener.boundPort) of \(name).")
+        var accept = Bytes()
+        accept.putLE32(id)
+        accept.putLE16(port)
+        accept += Bytes(ip.description.utf8)
+        send(wispPacket(Wisp.accept, listener.id, accept))
+        // The new stream starts like one the page opened: a CONTINUE with its buffer.
+        send(wispContinue(id, wispBuffer))
+        st.attach(conn)
+    }
+}
+
+func targetText(_ type: UInt8, _ host: String, _ port: UInt16) -> String {
+    let kind: String
+    switch type {
+    case Wisp.tcp: kind = "tcp"
+    case Wisp.udp: kind = "udp"
+    case Wisp.listener: kind = "listen tcp"
+    case Wisp.udpSocket: kind = "udp socket"
+    default: kind = "type\(type)"
+    }
+    return "\(kind) \(host.contains(":") && !host.hasPrefix("[") ? "[\(host)]" : host):\(port)"
+}
+
+/// A Wisp stream: a TCP connection, a TCP listener or a UDP socket.
+class WispStream: @unchecked Sendable {
+    let id: UInt32
+    let session: WispSession
+    let target: String
+    var ended = false
+    var clientClosed = false
+
+    init(id: UInt32, session: WispSession, target: String) {
+        self.id = id
+        self.session = session
+        self.target = target
+    }
+
+    func onData(_ payload: Bytes) {}
+    func onSockopt(_ payload: Bytes) { end(Reason.invalid, notify: true) }
+    /// The page's CLOSE (the stream is already out of the session's map).
+    func onClientClose() { end(0, notify: false) }
+    /// Releases what the stream holds.
+    func teardown() {}
+
+    /// Tears the stream down once; notify sends CLOSE with reason unless
+    /// the page closed the stream itself.
+    func end(_ reason: UInt8, notify: Bool) {
+        guard !ended else { return }
+        ended = true
+        session.forget(self)
+        teardown()
+        if notify && !clientClosed { session.send(wispClose(id, reason)) }
+        vlog("\(session.name): stream \(id) \(target): closed\(notify && !clientClosed ? String(format: " (0x%02x)", reason) : "")")
+    }
+
+    /// Logs why the stream is refused or closed, and closes it.
+    func refuse(_ reason: UInt8, _ why: String) {
+        if !clientClosed {
+            log("\(reason == Reason.blocked ? "Blocked" : "Refused") \(target) (stream \(id)) of \(session.name): \(why).")
+        }
+        end(reason, notify: true)
+    }
+}
+
+/// A TCP connection: dialed (full relay) or taken by a listener.
+final class TcpStream: WispStream, @unchecked Sendable {
+    var conn: NWConnection?
+    var ready = false
+    var pending: [Bytes] = [] // the page's data before the connection is up
+    var buffered = 0 // DATA packets pending or being written
+    var sinceContinue = 0
+
+    var credit: UInt32 { UInt32(max(0, Int(wispBuffer) - buffered)) }
+
+    func dialName(_ name: String, port: UInt16) {
+        let deadline = Date() + connectTimeout
+        DispatchQueue.global().async {
+            let found = resolve(name)
+            queue.async {
+                guard !self.ended else { return }
+                if let error = found.error {
+                    vlog("\(self.session.name): stream \(self.id) \(self.target): resolve: \(error)")
+                    return self.end(Reason.unreachable, notify: true)
+                }
+                let publicIPs = found.ips.filter { $0.isPublic }
+                guard !publicIPs.isEmpty else {
+                    return self.refuse(Reason.blocked, "\(name) resolves only to non-public addresses")
+                }
+                self.dial(publicIPs, port: port, deadline: deadline)
+            }
+        }
+    }
+
+    /// Dials the addresses in turn until one answers; the connect timeout covers them all.
+    func dial(_ addrs: [IP], port: UInt16, deadline: Date) {
+        guard !ended, let ip = addrs.first, let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+        let rest = Array(addrs.dropFirst())
+        let remaining = deadline.timeIntervalSinceNow
+        guard remaining > 0.05 else { return end(Reason.timeout, notify: true) }
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        tcp.connectionTimeout = max(1, Int(remaining.rounded(.up)))
+        let conn = NWConnection(host: nwHost(ip), port: nwPort, using: NWParameters(tls: nil, tcp: tcp))
+        self.conn = conn
+        let settled = Flag()
+        let failed: @Sendable (UInt8, String) -> Void = { [weak self] reason, detail in
+            guard let self, !settled.on else { return }
+            settled.on = true
+            conn.cancel()
+            if !rest.isEmpty && deadline.timeIntervalSinceNow > 0.05 { return self.dial(rest, port: port, deadline: deadline) }
+            vlog("\(self.session.name): stream \(self.id) \(self.target): \(detail)")
+            self.end(reason, notify: true)
+        }
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self, !self.ended, self.conn === conn else { return }
+            switch state {
+            case .ready:
+                if !settled.on {
+                    settled.on = true
+                    self.becameReady(confirm: true)
+                }
+            case .waiting(let error), .failed(let error):
+                if self.ready {
+                    vlog("\(self.session.name): stream \(self.id) \(self.target): \(error)")
+                    self.end(Reason.network, notify: true)
+                } else {
+                    failed(reasonFor(error), "\(error)")
+                }
+            default:
+                break
+            }
+        }
+        conn.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + remaining) { [weak self] in
+            guard let self, !self.ended, self.conn === conn else { return }
+            failed(Reason.timeout, "connect timed out")
+        }
+    }
+
+    /// A connection a listener accepted.
+    func attach(_ conn: NWConnection) {
+        self.conn = conn
+        conn.stateUpdateHandler = { [weak self] state in
+            guard let self, !self.ended, self.conn === conn else { return }
+            switch state {
+            case .ready: if !self.ready { self.becameReady(confirm: false) }
+            case .failed(let error):
+                vlog("\(self.session.name): stream \(self.id) \(self.target): \(error)")
+                self.end(Reason.network, notify: true)
+            default: break
+            }
+        }
+        conn.start(queue: queue)
+    }
+
+    func becameReady(confirm: Bool) {
+        ready = true
+        vlog("\(session.name): stream \(id) \(target): open")
+        // Wisp v2's stream-open confirmation: the stream is up.
+        if confirm && !clientClosed { session.send(wispContinue(id, credit)) }
+        let waiting = pending
+        pending = []
+        for b in waiting { write(b) }
+        readMore()
+    }
+
+    func readMore() {
+        guard let conn, !ended, !clientClosed else { return }
+        conn.receive(minimumIncompleteLength: 1, maximumLength: readChunk) { [weak self] data, _, complete, error in
+            guard let self, !self.ended, !self.clientClosed else { return }
+            if let data, !data.isEmpty { self.session.send(wispPacket(Wisp.data, self.id, Bytes(data))) }
+            if complete { return self.end(Reason.voluntary, notify: true) }
+            if let error {
+                vlog("\(self.session.name): stream \(self.id) \(self.target): read: \(error)")
+                return self.end(Reason.network, notify: true)
+            }
+            self.session.whenWritable { [weak self] in self?.readMore() }
+        }
+    }
+
+    override func onData(_ payload: Bytes) {
+        guard !ended, !clientClosed else { return }
+        if buffered >= 4 * Int(wispBuffer) { return refuse(Reason.throttled, "the page sent far more than its CONTINUE credit") }
+        buffered += 1
+        if ready { write(payload) } else { pending.append(payload) }
+    }
+
+    func write(_ b: Bytes) {
+        guard let conn else { return }
+        conn.send(content: Data(b), completion: .contentProcessed { [weak self] error in
+            guard let self, !self.ended else { return }
+            self.buffered -= 1
+            if let error {
+                vlog("\(self.session.name): stream \(self.id) \(self.target): write: \(error)")
+                return self.end(Reason.network, notify: true)
+            }
+            if self.clientClosed {
+                if self.buffered == 0 { self.end(0, notify: false) }
+                return
+            }
+            self.sinceContinue += 1
+            if self.sinceContinue >= max(1, Int(wispBuffer) / 2) {
+                self.sinceContinue = 0
+                self.session.send(wispContinue(self.id, self.credit))
+            }
+        })
+    }
+
+    /// The page's CLOSE: stop dialing, write what the page already sent, then close.
+    override func onClientClose() {
+        if !ready || buffered == 0 { return end(0, notify: false) }
+        // Out of the session's map now: this keeps the stream until it's written.
+        queue.asyncAfter(deadline: .now() + 10) { self.end(0, notify: false) }
+    }
+
+    override func teardown() {
+        conn?.cancel()
+        pending = []
+    }
+
+    deinit { conn?.cancel() }
+}
+
+/// A TCP listener (socket extension): its connections become streams.
+final class ListenerStream: WispStream, @unchecked Sendable {
+    var listener: NWListener?
+    var boundPort: UInt16 = 0
+
+    func open(host: String, port: UInt16) {
+        let ip = IP.parse(host)
+        if !host.isEmpty && ip == nil { return refuse(Reason.invalid, "\(host) isn't an IP address") }
+        let families = ip.map { (v4: $0.isV4, v6: !$0.isV4) } ?? (v4: true, v6: true)
+        let specific = ip.flatMap { $0.isUnspecified ? nil : $0 }
+        guard listenPorts.contains(port) else {
+            return refuse(Reason.blocked, "listeners may take port 50890, or one the system picks (0)")
+        }
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
+        if host == "0.0.0.0" || host == "::" || host == "[::]" {
+            (params.defaultProtocolStack.internetProtocol as? NWProtocolIP.Options)?.version = families.v4 ? .v4 : .v6
+        }
+        let nwPort = port == 0 ? NWEndpoint.Port.any : NWEndpoint.Port(rawValue: port)!
+        let l: NWListener
+        do {
+            if let ip = specific {
+                params.requiredLocalEndpoint = .hostPort(host: nwHost(ip), port: nwPort)
+                l = try NWListener(using: params)
+            } else {
+                l = try NWListener(using: params, on: nwPort)
+            }
+        } catch {
+            return refuse(Reason.network, "\(error)")
+        }
+        listener = l
+        let bound = Flag()
+        l.stateUpdateHandler = { [weak self] state in
+            guard let self, !self.ended else { return }
+            switch state {
+            case .ready:
+                guard !bound.on else { return }
+                bound.on = true
+                self.boundPort = l.port?.rawValue ?? port
+                let addrs = specific.map { [$0.plain] } ?? boundAddresses(v4: families.v4, v6: families.v6)
+                var payload = Bytes()
+                payload.putLE16(self.boundPort)
+                payload += Bytes(addrs.joined(separator: ",").utf8)
+                self.session.send(wispPacket(Wisp.bound, self.id, payload))
+                vlog("\(self.session.name): stream \(self.id) \(self.target): listening on port \(self.boundPort)")
+            case .failed(let error), .waiting(let error):
+                self.refuse(Reason.network, "\(error)")
+            default:
+                break
+            }
+        }
+        l.newConnectionHandler = { [weak self] conn in
+            guard let self, !self.ended else { return conn.cancel() }
+            self.session.accepted(conn, by: self)
+        }
+        l.start(queue: queue)
+    }
+
+    override func onData(_ payload: Bytes) { refuse(Reason.invalid, "DATA on a listener") }
+
+    override func teardown() { listener?.cancel() }
+
+    deinit { listener?.cancel() }
+}
+
+/// Where a listener or socket on the unspecified address can be reached:
+/// every address of the host's up, non-loopback interfaces, in the families bound.
+func boundAddresses(v4: Bool, v6: Bool) -> [String] {
+    var out: [String] = []
+    for i in listInterfaces() {
+        for a in i.addrs where !a.ip.isLoopback && (a.ip.isV4 ? v4 : v6) && !out.contains(a.ip.plain) { out.append(a.ip.plain) }
+    }
+    return out
+}
+
+// MARK: - UDP sockets and Bonjour
+
+/// A UDP socket (socket extension) that sends one thing: mDNS
+/// announcements, which it hands to Bonjour instead of sending them. No
+/// socket is bound and nothing is received, so BOUND carries a pseudo port.
+final class UdpStream: WispStream, @unchecked Sendable {
+    var ifIndex: UInt32 = 0 // kDNSServiceInterfaceIndexAny: every interface Bonjour uses
+    var ifName = "every interface"
+    var sinceContinue = 0
+    var ads: [String: BonjourAd] = [:]
+
+    func open(host: String, port: UInt16) {
+        if !host.isEmpty {
+            guard let ip = IP.parse(host) else { return refuse(Reason.invalid, "\(host) isn't an IP address") }
+            guard ip.isV4 else { return refuse(Reason.blocked, "UDP sockets are IPv4 only") }
+        }
+        guard port == 0 else { return refuse(Reason.blocked, "UDP sockets take a port the system picks (0)") }
+        // A pseudo port: nothing is bound, the page never uses it.
+        let pseudo = UInt16.random(in: 49152...65535)
+        var payload = Bytes()
+        payload.putLE16(pseudo)
+        let addrs = host.isEmpty || IP.parse(host)!.isUnspecified ? boundAddresses(v4: true, v6: false) : [IP.parse(host)!.plain]
+        payload += Bytes(addrs.joined(separator: ",").utf8)
+        session.send(wispPacket(Wisp.bound, id, payload))
+        session.send(wispContinue(id, wispBuffer))
+    }
+
+    override func onData(_ p: Bytes) {
+        guard !ended else { return }
+        guard p.count >= 3, p.count >= 3 + Int(p[2]) else { return refuse(Reason.invalid, "a malformed datagram") }
+        let port = p.le16(0), n = Int(p[2])
+        let text = String(decoding: p[3..<3 + n], as: UTF8.self)
+        guard let ip = IP.parse(text), port != 0 else {
+            return refuse(Reason.invalid, "a datagram to \"\(text)\" port \(port): not an IP address and port")
+        }
+        let dst = "\(ip.hostText):\(port)"
+        guard ip.unzoned == IP.mdnsGroup && port == 5353 else {
+            return refuse(Reason.blocked, "a datagram to \(dst): only mDNS announcements (224.0.0.251:5353) are allowed")
+        }
+        guard let services = parseAnnouncement(Array(p[(3 + n)...])) else {
+            return refuse(Reason.blocked, "a datagram to \(dst) that isn't an mDNS announcement: this relay hands announcements to Bonjour and sends nothing else")
+        }
+        for s in services { announce(s) }
+        guard !ended else { return }
+        sinceContinue += 1
+        if sinceContinue >= max(1, Int(wispBuffer) / 2) {
+            sinceContinue = 0
+            session.send(wispContinue(id, wispBuffer))
+        }
+    }
+
+    override func onSockopt(_ p: Bytes) {
+        guard !ended else { return }
+        guard let option = p.first else { return refuse(Reason.invalid, "an empty SOCKOPT") }
+        let value = Array(p.dropFirst())
+        let text = String(decoding: value, as: UTF8.self)
+        switch option {
+        case 0x01: // multicast interface: where the announcements are registered
+            if text == "*" {
+                ifIndex = 0
+                ifName = "every interface"
+            } else if let index = interfaceIndex(text) {
+                ifIndex = index
+                ifName = text
+            } else {
+                refuse(Reason.invalid, "SOCKOPT multicast interface: no interface \"\(text)\"")
+            }
+        case 0x02: // multicast TTL: accepted, nothing to apply (Bonjour sends)
+            if value.count != 1 { refuse(Reason.invalid, "SOCKOPT multicast TTL: want one byte") }
+        case 0x03:
+            let group = String(text.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+            guard let ip = IP.parse(group), ip.isMulticast else {
+                return refuse(Reason.invalid, "SOCKOPT join group: \"\(group)\" isn't a multicast address")
+            }
+            refuse(Reason.blocked, "SOCKOPT join group \(ip): this relay receives no datagrams")
+        case 0x04: // multicast loopback: accepted, nothing to apply
+            if value.count != 1 || value[0] > 1 { refuse(Reason.invalid, "SOCKOPT multicast loopback: want one byte, 0 or 1") }
+        default:
+            refuse(Reason.invalid, "unknown SOCKOPT option 0x\(String(option, radix: 16))")
+        }
+    }
+
+    /// One service of an announcement: registered, updated, or (TTL 0,
+    /// a goodbye) withdrawn. A repeated announcement changes nothing.
+    func announce(_ s: AnnouncedService) {
+        let same = { (ad: BonjourAd) in ad.instance.lowercased() == s.instance.lowercased() && ad.type.lowercased() == s.type.lowercased() }
+        if s.goodbye {
+            for (key, ad) in ads where same(ad) {
+                ads.removeValue(forKey: key)
+                withdraw(ad, "the page's goodbye")
+            }
+            return
+        }
+        guard let port = s.port else { return }
+        let txt = s.txt ?? []
+        let key = "\(s.instance.lowercased())|\(s.type.lowercased())|\(ifIndex)"
+        if let ad = ads[key] {
+            if ad.port == port && ad.txt == txt { return } // a repeat: already announced
+            if ad.port == port, let ref = ad.ref {
+                ad.txt = txt
+                let err = txt.withUnsafeBytes { DNSServiceUpdateRecord(ref, nil, 0, UInt16(txt.count), $0.baseAddress, 0) }
+                if err != DNSServiceErrorType(kDNSServiceErr_NoError) { log("Bonjour didn't take the new TXT of \"\(ad.title)\": error \(err).") }
+                return
+            }
+            ads.removeValue(forKey: key)
+            withdraw(ad, "its port changed")
+        }
+        let ad = BonjourAd(instance: s.instance, type: s.type, port: port, txt: txt, ifIndex: ifIndex, ifName: ifName, owner: self)
+        if let err = ad.register() {
+            return refuse(Reason.network, "Bonjour refused to announce \"\(ad.title)\" (\(s.type)): \(err)")
+        }
+        ads[key] = ad
+        log("Announcing \"\(ad.title)\" (\(s.type), port \(port)) on \(ifName) for \(session.name).")
+        if s.type.lowercased() == "_remotepairing-pairable-host._tcp" {
+            say("  On the iPhone: Settings › Privacy & Security › Developer Mode › Pair with \"\(ad.title)\", then type the code the page shows.")
+        }
+    }
+
+    func withdraw(_ ad: BonjourAd, _ why: String) {
+        ad.deregister()
+        log("Withdrew \"\(ad.title)\" (\(ad.type)) for \(session.name): \(why).")
+    }
+
+    override func teardown() {
+        let why = session.ended ? "the page disconnected" : clientClosed ? "the page closed its socket" : "its socket closed"
+        for ad in ads.values { withdraw(ad, why) }
+        ads = [:]
+    }
+}
+
+/// A service in a page's mDNS announcement.
+struct AnnouncedService {
+    var instance: String
+    var type: String // "_service._tcp"
+    var port: UInt16?
+    var txt: Bytes?
+    var goodbye = false
+}
+
+/// Reads a (possibly compressed) DNS name at pos: its labels and the position after it.
+func readName(_ p: Bytes, _ start: Int) -> (labels: [String], next: Int)? {
+    var labels: [String] = []
+    var pos = start, next: Int?, jumps = 0
+    while true {
+        guard pos < p.count else { return nil }
+        let len = Int(p[pos])
+        if len == 0 { return (labels, next ?? pos + 1) }
+        if len & 0xc0 == 0xc0 {
+            guard pos + 1 < p.count, jumps < 32 else { return nil }
+            if next == nil { next = pos + 2 }
+            pos = (len & 0x3f) << 8 | Int(p[pos + 1])
+            jumps += 1
+            continue
+        }
+        guard len < 64, pos + 1 + len <= p.count, labels.count < 128 else { return nil }
+        labels.append(String(decoding: p[pos + 1..<pos + 1 + len], as: UTF8.self))
+        pos += 1 + len
+    }
+}
+
+/// The services an mDNS response announces (the web engine's layout: PTR,
+/// SRV, TXT and an address record), or nil if it isn't an announcement.
+/// Address records are left out: Bonjour announces this host's own.
+func parseAnnouncement(_ p: Bytes) -> [AnnouncedService]? {
+    guard p.count >= 12, p[2] & 0x80 != 0, (p[2] >> 3) & 0x0f == 0 else { return nil } // a standard response
+    let questions = p.u16(4), records = p.u16(6) + p.u16(8) + p.u16(10)
+    var pos = 12
+    for _ in 0..<questions {
+        guard let n = readName(p, pos), n.next + 4 <= p.count else { return nil }
+        pos = n.next + 4
+    }
+    func lower(_ labels: [String]) -> [String] { labels.map { $0.lowercased() } }
+    func isServiceType(_ l: [String]) -> Bool {
+        l.count == 3 && l[0].hasPrefix("_") && l[0].count > 1 && (l[1].lowercased() == "_tcp" || l[1].lowercased() == "_udp") && l[2].lowercased() == "local"
+    }
+    var found: [String: AnnouncedService] = [:]
+    var order: [String] = []
+    func service(_ full: [String]) -> String? {
+        guard full.count == 4, isServiceType(Array(full[1...])), !full[0].isEmpty else { return nil }
+        let key = lower(full).joined(separator: ".")
+        if found[key] == nil {
+            found[key] = AnnouncedService(instance: full[0], type: "\(full[1]).\(full[2])")
+            order.append(key)
+        }
+        return key
+    }
+    for _ in 0..<records {
+        guard let owner = readName(p, pos), owner.next + 10 <= p.count else { return nil }
+        let at = owner.next
+        let type = p.u16(at), ttl = p.u32(at + 4), len = p.u16(at + 8)
+        let start = at + 10
+        guard start + len <= p.count else { return nil }
+        switch type {
+        case 12: // PTR: "_service._tcp.local" → "<instance>._service._tcp.local"
+            guard isServiceType(owner.labels), let target = readName(p, start),
+                  lower(Array(target.labels.dropFirst())) == lower(owner.labels), let key = service(target.labels) else { break }
+            if ttl == 0 { found[key]?.goodbye = true }
+        case 33: // SRV
+            guard len >= 7, let key = service(owner.labels) else { break }
+            found[key]?.port = UInt16(p.u16(start + 4))
+            if ttl == 0 { found[key]?.goodbye = true }
+        case 16: // TXT
+            guard let key = service(owner.labels) else { break }
+            found[key]?.txt = Array(p[start..<start + len])
+        default:
+            break
+        }
+        pos = start + len
+    }
+    let services = order.compactMap { found[$0] }.filter { $0.goodbye || $0.port != nil }
+    return services.isEmpty ? nil : services
+}
+
+/// TXT record strings as key=value.
+func txtValues(_ txt: Bytes) -> [String: String] {
+    var out: [String: String] = [:]
+    var i = 0
+    while i < txt.count {
+        let n = Int(txt[i])
+        i += 1
+        guard i + n <= txt.count else { break }
+        let entry = String(decoding: txt[i..<i + n], as: UTF8.self)
+        i += n
+        let parts = entry.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+        let key = parts[0].lowercased()
+        if parts.count == 2 && out[key] == nil { out[key] = String(parts[1]) }
+    }
+    return out
+}
+
+/// One Bonjour registration made for a page's announcement.
+final class BonjourAd: @unchecked Sendable {
+    nonisolated(unsafe) static var live: [Int: BonjourAd] = [:]
+    nonisolated(unsafe) static var nextToken = 1
+
+    let token: Int
+    let instance: String
+    let type: String
+    let port: UInt16
+    var txt: Bytes
+    let ifIndex: UInt32
+    let ifName: String
+    weak var owner: UdpStream?
+    var ref: DNSServiceRef?
+
+    var title: String { txtValues(txt)["name"] ?? instance }
+
+    init(instance: String, type: String, port: UInt16, txt: Bytes, ifIndex: UInt32, ifName: String, owner: UdpStream) {
+        token = BonjourAd.nextToken
+        BonjourAd.nextToken += 1
+        self.instance = instance
+        self.type = type
+        self.port = port
+        self.txt = txt
+        self.ifIndex = ifIndex
+        self.ifName = ifName
+        self.owner = owner
+    }
+
+    /// Registers it (this host's name and addresses, the page's port and
+    /// TXT); nil when that worked, else why not.
+    func register() -> String? {
+        var ref: DNSServiceRef?
+        let err = txt.withUnsafeBytes { raw in
+            DNSServiceRegister(&ref, DNSServiceFlags(kDNSServiceFlagsNoAutoRename), ifIndex, instance, type, "local.", nil,
+                               port.bigEndian, UInt16(txt.count), raw.baseAddress,
+                               { _, _, err, _, _, _, context in BonjourAd.replied(Int(bitPattern: context), err) },
+                               UnsafeMutableRawPointer(bitPattern: token))
+        }
+        guard err == DNSServiceErrorType(kDNSServiceErr_NoError), let ref else { return bonjourError(err) }
+        DNSServiceSetDispatchQueue(ref, queue)
+        self.ref = ref
+        BonjourAd.live[token] = self
+        return nil
+    }
+
+    func deregister() {
+        if let ref { DNSServiceRefDeallocate(ref) } // withdraws it (a goodbye on the LAN)
+        ref = nil
+        BonjourAd.live.removeValue(forKey: token)
+    }
+
+    static func replied(_ token: Int, _ err: DNSServiceErrorType) {
+        guard let ad = live[token] else { return }
+        if err == DNSServiceErrorType(kDNSServiceErr_NoError) {
+            vlog("Bonjour registered \"\(ad.title)\" (\(ad.type)) on \(ad.ifName).")
+            return
+        }
+        ad.deregister()
+        if let owner = ad.owner {
+            owner.ads = owner.ads.filter { $0.value !== ad }
+            owner.refuse(Reason.network, "Bonjour couldn't announce \"\(ad.title)\" (\(ad.type)): \(bonjourError(err))")
+        }
+    }
+}
+
+func bonjourError(_ err: DNSServiceErrorType) -> String {
+    switch Int(err) {
+    case kDNSServiceErr_NameConflict: return "another host on the LAN has that name (error \(err))"
+    case kDNSServiceErr_PolicyDenied: return "not allowed: Local Network access, or a service type not in NSBonjourServices (error \(err))"
+    case kDNSServiceErr_BadParam: return "a name or type Bonjour won't take (error \(err))"
+    default: return "error \(err)"
+    }
+}
+
+// MARK: - PEERS: a Bonjour browse of the LAN
+
+/// Finds the LAN's iPhones and other Apple devices (PEERS): browses for
+/// a second and a half, resolves each to IPv4 addresses, and reuses the
+/// answer for 10 s.
+final class PeerBrowser: @unchecked Sendable {
+    final class Found: @unchecked Sendable {
+        let instance: String
+        let type: String
+        var target = ""
+        var txt: [String: String] = [:]
+        var ips: [IP] = []
+        init(instance: String, type: String) {
+            self.instance = instance
+            self.type = type
+        }
+    }
+
+    static let services = ["_remotepairing._tcp", "_remotepairing-manual-pairing._tcp", "_apple-mobdev2._tcp"]
+    var cached: (at: Date, json: Bytes)?
+    var waiting: [(Bytes) -> Void] = []
+    var running = false
+    var browseRefs: [DNSServiceRef] = []
+    var refs: [DNSServiceRef] = []
+    var found: [Int: Found] = [:]
+    var nextToken = 1
+    var error: String?
+
+    func request(_ answer: @escaping (Bytes) -> Void) {
+        if options.profile == .pairing { // it connects nowhere: no host to pick
+            return answer(Bytes(#"{"source":"none","peers":[]}"#.utf8))
+        }
+        if let c = cached, Date().timeIntervalSince(c.at) < 10, waiting.isEmpty { return answer(c.json) }
+        waiting.append(answer)
+        guard !running else { return }
+        running = true
+        found = [:]
+        error = nil
+        for type in PeerBrowser.services {
+            var ref: DNSServiceRef?
+            let err = DNSServiceBrowse(&ref, 0, 0, type, "local.", { _, flags, ifIndex, err, name, type, domain, _ in
+                peerBrowser.browsed(flags, ifIndex, err, name, type, domain)
+            }, nil)
+            if err == DNSServiceErrorType(kDNSServiceErr_NoError), let ref {
+                DNSServiceSetDispatchQueue(ref, queue)
+                browseRefs.append(ref)
+            } else {
+                error = "Bonjour browse: \(bonjourError(err))"
+            }
+        }
+        queue.asyncAfter(deadline: .now() + 1.5) { [self] in
+            for r in browseRefs { DNSServiceRefDeallocate(r) }
+            browseRefs = []
+        }
+        queue.asyncAfter(deadline: .now() + 2.5) { [self] in finish() }
+    }
+
+    func browsed(_ flags: DNSServiceFlags, _ ifIndex: UInt32, _ err: DNSServiceErrorType,
+                 _ name: UnsafePointer<CChar>?, _ type: UnsafePointer<CChar>?, _ domain: UnsafePointer<CChar>?) {
+        guard running else { return }
+        guard err == DNSServiceErrorType(kDNSServiceErr_NoError) else {
+            error = "Bonjour browse: \(bonjourError(err))"
+            return
+        }
+        guard flags & DNSServiceFlags(kDNSServiceFlagsAdd) != 0, let name, let type, let domain else { return }
+        let token = nextToken
+        nextToken += 1
+        found[token] = Found(instance: String(cString: name), type: String(cString: type))
+        var ref: DNSServiceRef?
+        let e = DNSServiceResolve(&ref, 0, ifIndex, name, type, domain, { _, _, ifIndex, err, _, target, _, txtLen, txt, context in
+            peerBrowser.resolved(Int(bitPattern: context), ifIndex, err, target, txtLen, txt)
+        }, UnsafeMutableRawPointer(bitPattern: token))
+        if e == DNSServiceErrorType(kDNSServiceErr_NoError), let ref {
+            DNSServiceSetDispatchQueue(ref, queue)
+            refs.append(ref)
+        }
+    }
+
+    func resolved(_ token: Int, _ ifIndex: UInt32, _ err: DNSServiceErrorType, _ target: UnsafePointer<CChar>?,
+                  _ txtLen: UInt16, _ txt: UnsafePointer<UInt8>?) {
+        guard running, let f = found[token], err == DNSServiceErrorType(kDNSServiceErr_NoError), let target, f.target.isEmpty else { return }
+        f.target = String(cString: target)
+        if let txt { f.txt = txtValues(Bytes(UnsafeBufferPointer(start: txt, count: Int(txtLen)))) }
+        var ref: DNSServiceRef?
+        let e = DNSServiceGetAddrInfo(&ref, 0, ifIndex, DNSServiceProtocol(kDNSServiceProtocol_IPv4), target, { _, _, _, err, _, address, _, context in
+            peerBrowser.addressed(Int(bitPattern: context), err, address)
+        }, UnsafeMutableRawPointer(bitPattern: token))
+        if e == DNSServiceErrorType(kDNSServiceErr_NoError), let ref {
+            DNSServiceSetDispatchQueue(ref, queue)
+            refs.append(ref)
+        }
+    }
+
+    func addressed(_ token: Int, _ err: DNSServiceErrorType, _ address: UnsafePointer<sockaddr>?) {
+        guard running, let f = found[token], err == DNSServiceErrorType(kDNSServiceErr_NoError), let address,
+              let ip = ipFromSockaddr(address), ip.isV4, !f.ips.contains(ip) else { return }
+        f.ips.append(ip)
+    }
+
+    func finish() {
+        for r in refs { DNSServiceRefDeallocate(r) }
+        refs = []
+        running = false
+        // IPv4, one entry per address, never this host's own, only what the
+        // full relay's rules would let the page connect to; sorted by name.
+        let own = Set(listInterfaces().flatMap { $0.addrs.map { $0.ip.unzoned } })
+        var peers: [PeerJSON] = []
+        var at: [IP: Int] = [:]
+        for token in found.keys.sorted() {
+            guard let f = found[token] else { continue }
+            let name = f.txt["name"].flatMap { $0.isEmpty ? nil : $0 } ?? f.target.split(separator: ".").first.map(String.init) ?? f.instance
+            let os = osFor(f.type, f.txt["model"] ?? "")
+            for ip in f.ips where (ip.isPrivate || ip.isCGNAT) && !own.contains(ip) {
+                if let i = at[ip] {
+                    if peers[i].os.isEmpty { peers[i].os = os }
+                    continue
+                }
+                at[ip] = peers.count
+                peers.append(PeerJSON(ip: ip.description, name: name, os: os, online: true))
+            }
+        }
+        peers.sort { a, b in
+            let (x, y) = (a.name.lowercased(), b.name.lowercased())
+            return x != y ? x < y : (IP.parse(a.ip)?.bytes ?? []).lexicographicallyPrecedes(IP.parse(b.ip)?.bytes ?? [])
+        }
+        let json = encodeJSON(PeersJSON(source: "mdns", peers: peers, error: peers.isEmpty ? error : nil))
+        cached = (Date(), json)
+        let answers = waiting
+        waiting = []
+        for a in answers { a(json) }
+    }
+}
+
+/// The OS of a device found under a service. Only a TXT model= tells an
+/// Apple TV or a Vision Pro from an iPhone.
+func osFor(_ type: String, _ model: String) -> String {
+    if model.hasPrefix("AppleTV") { return "tvOS" }
+    if model.hasPrefix("RealityDevice") { return "visionOS" }
+    if model.hasPrefix("iPhone") || model.hasPrefix("iPad") || model.hasPrefix("iPod") { return "iOS" }
+    if model.contains("Mac") { return "macOS" }
+    return type.hasPrefix("_remotepairing-manual-pairing") ? "" : "iOS"
+}
+
+let peerBrowser = PeerBrowser()
+
+// MARK: - JSON answers
+
+struct PeerJSON: Encodable {
+    let ip: String
+    let name: String
+    var os: String
+    let online: Bool
+}
+
+struct PeersJSON: Encodable {
+    let source: String
+    let peers: [PeerJSON]
+    let error: String?
+}
+
+struct InterfaceJSON: Encodable {
+    let name: String
+    let index: Int
+    let lan: Bool
+    let addrs: [String]
+    let arrived: Bool?
+}
+
+struct StatusJSON: Encodable {
+    struct Rtc: Encodable { let port: Int }
+    struct Exit: Encodable { let kind: String }
+    struct Limits: Encodable {
+        let max_streams: Int
+        let max_new_streams_per_second: Int
+        let connect_timeout_ms: Int
+        let max_listeners: Int
+        let max_udp_sockets: Int
+    }
+    let name: String
+    let version: String
+    let profile: String
+    let mode: String?
+    let lan: Bool?
+    let exit: Exit?
+    let rtc: Rtc
+    let connections: Int
+    let streams: Int
+    let limits: Limits
+    let uptime_secs: Int
+}
+
+func encodeJSON<T: Encodable>(_ value: T) -> Bytes {
+    let e = JSONEncoder()
+    e.outputFormatting = [.withoutEscapingSlashes]
+    return (try? e.encode(value)).map { Bytes($0) } ?? Bytes("{}".utf8)
+}
+
+/// INTERFACES: the host's up, non-loopback interfaces; "arrived" marks the
+/// one holding the address the page reached this relay at.
+func interfacesJSON(arrived: IP?) -> Bytes {
+    var marked = false
+    let list = listInterfaces().map { i -> InterfaceJSON in
+        var here = false
+        if let arrived, !marked, i.addrs.contains(where: { $0.ip == arrived }) {
+            here = true
+            marked = true
+        }
+        return InterfaceJSON(name: i.name, index: i.index, lan: i.lan, addrs: i.addrs.map { "\($0.ip.plain)/\($0.prefix)" },
+                             arrived: here ? true : nil)
+    }
+    return encodeJSON(list)
+}
+
+let startTime = Date()
+
+func statusJSON() -> Bytes {
+    let sessions = rtc?.peers.values.compactMap { $0.session } ?? []
+    let full = options.profile == .full
+    return encodeJSON(StatusJSON(
+        name: "wisp-relay-swift", version: relayVersion, profile: options.profile.rawValue,
+        mode: full ? "direct" : nil, lan: full ? true : nil, exit: full ? .init(kind: "local") : nil,
+        rtc: .init(port: Int(options.port)), connections: sessions.count,
+        streams: sessions.reduce(0) { $0 + $1.streams.count },
+        limits: .init(max_streams: maxStreams, max_new_streams_per_second: Int(maxNewStreamsPerSecond),
+                      connect_timeout_ms: Int(connectTimeout * 1000), max_listeners: maxListeners, max_udp_sockets: maxUdpSockets),
+        uptime_secs: Int(Date().timeIntervalSince(startTime))))
+}
+
+// MARK: - QR code
+
+/// The QR code's modules (true = dark), from Core Image.
+func qrModules(_ text: String) -> [[Bool]]? {
+    guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
+    filter.setValue(Data(text.utf8), forKey: "inputMessage")
+    filter.setValue("L", forKey: "inputCorrectionLevel")
+    guard let image = filter.outputImage else { return nil }
+    let w = Int(image.extent.width), h = Int(image.extent.height)
+    var pixels = Bytes(repeating: 0, count: w * h * 4)
+    CIContext().render(image, toBitmap: &pixels, rowBytes: w * 4, bounds: image.extent, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+    var rows = (0..<h).map { y in (0..<w).map { x in pixels[(y * w + x) * 4] < 128 } }
+    // Core Image adds its own margin: keep just the symbol.
+    let dark = rows.indices.filter { rows[$0].contains(true) }
+    let cols = (0..<w).filter { x in rows.contains { $0[x] } }
+    guard let top = dark.first, let bottom = dark.last, let left = cols.first, let right = cols.last else { return nil }
+    rows = rows[top...bottom].map { Array($0[left...right]) }
+    // The top-right corner holds a finder pattern; if it doesn't, the bitmap came out upside down.
+    let n = rows.count
+    let finder = (0..<7).allSatisfy { i in (0..<7).allSatisfy { j in
+        rows[i][n - 7 + j] == (i == 0 || i == 6 || j == 0 || j == 6 || (2...4).contains(i) && (2...4).contains(j))
+    } }
+    return finder ? rows : rows.reversed()
+}
+
+/// Half blocks, two rows of modules per line. With color: dark on bright
+/// white. Without: the light modules are drawn, for the usual dark terminal.
+func qrText(_ m: [[Bool]], color: Bool) -> String {
+    let quiet = 2, n = m.count
+    func at(_ x: Int, _ y: Int) -> Bool {
+        let dark = x >= 0 && y >= 0 && x < n && y < n && m[y][x]
+        return color ? dark : !dark && y < n + quiet
+    }
+    var out = ""
+    for y in stride(from: -quiet, to: n + quiet, by: 2) {
+        if color { out += "\u{1b}[30;107m" }
+        for x in -quiet..<n + quiet {
+            switch (at(x, y), at(x, y + 1)) {
+            case (true, true): out += "█"
+            case (true, false): out += "▀"
+            case (false, true): out += "▄"
+            default: out += " "
+            }
+        }
+        if color { out += "\u{1b}[0m" }
+        out += "\n"
+    }
+    return out
+}
+
+#if canImport(PlaygroundSupport)
+final class Screen: ObservableObject {
+    @Published var title = "Starting the relay…"
+    @Published var modules: [[Bool]] = []
+    @Published var link = ""
+    @Published var steps: [String] = []
+    @Published var lines: [String] = []
+    @Published var scanning = false
+    @Published var note = ""
+}
+
+let screen = Screen()
+
+struct ScreenView: View {
+    @ObservedObject var model: Screen
+    @State var answer = ""
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(model.title).font(.headline)
+                answerControls
+                if !model.modules.isEmpty {
+                    let modules = model.modules
+                    Canvas { ctx, size in
+                        let n = modules.count + 4, cell = min(size.width, size.height) / CGFloat(n)
+                        ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
+                        for (y, row) in modules.enumerated() {
+                            for (x, dark) in row.enumerated() where dark {
+                                ctx.fill(Path(CGRect(x: CGFloat(x + 2) * cell, y: CGFloat(y + 2) * cell, width: cell, height: cell)), with: .color(.black))
+                            }
+                        }
+                    }
+                    .frame(width: 320, height: 320)
+                    .frame(maxWidth: .infinity)
+                }
+                ForEach(model.steps, id: \.self) { Text($0).font(.callout) }
+                Text(model.link).font(.caption2).textSelection(.enabled)
+                Divider()
+                ForEach(Array(model.lines.enumerated()), id: \.offset) { line in
+                    Text(line.element).font(.system(.caption, design: .monospaced))
+                }
+            }
+            .padding()
+        }
+    }
+
+    /// The page's answer, when it can't reach the relay: typed, pasted or scanned.
+    var answerControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                TextField("siw-answer:…", text: $answer)
+                    .textFieldStyle(.roundedBorder)
+                    .disableAutocorrection(true)
+                Button("Use") {
+                    let text = answer
+                    answer = ""
+                    queue.async { takeAnswer(text, from: "the field") }
+                }
+                #if canImport(UIKit)
+                Button(model.scanning ? "Stop" : "Scan answer") {
+                    if model.scanning { model.scanning = false } else { startScanning() }
+                }
+                #endif
+            }
+            #if canImport(UIKit)
+            if model.scanning {
+                ScannerPanel().frame(height: 320)
+            }
+            #endif
+            if !model.note.isEmpty { Text(model.note).font(.footnote).foregroundColor(.secondary) }
+        }
+    }
+}
+
+#if canImport(UIKit)
+/// Asks for the camera once, then shows the scanner.
+@MainActor func startScanning() {
+    let denied = "The camera isn't allowed: turn it on for Swift Playgrounds in Settings › Privacy & Security › Camera, or paste the line into the field."
+    switch AVCaptureDevice.authorizationStatus(for: .video) {
+    case .authorized:
+        screen.note = ""
+        screen.scanning = true
+    case .notDetermined:
+        AVCaptureDevice.requestAccess(for: .video) { granted in
+            DispatchQueue.main.async {
+                screen.note = granted ? "" : denied
+                screen.scanning = granted
+            }
+        }
+    default:
+        screen.note = denied
+    }
+}
+
+final class SessionBox: @unchecked Sendable {
+    let session = AVCaptureSession()
+}
+
+/// The camera, looking for the QR code of the page's answer.
+final class ScannerView: UIView, AVCaptureMetadataOutputObjectsDelegate {
+    let box = SessionBox()
+    var preview: AVCaptureVideoPreviewLayer?
+    var taken = false
+
+    /// Starts the camera; why not, if it can't.
+    func start() -> String? {
+        let session = box.session
+        guard let camera = AVCaptureDevice.default(for: .video), let input = try? AVCaptureDeviceInput(device: camera),
+              session.canAddInput(input) else { return "There is no camera to scan with: paste the line into the field." }
+        session.addInput(input)
+        let output = AVCaptureMetadataOutput()
+        guard session.canAddOutput(output) else { return "The camera can't read QR codes here: paste the line into the field." }
+        session.addOutput(output)
+        output.setMetadataObjectsDelegate(self, queue: .main)
+        guard output.availableMetadataObjectTypes.contains(.qr) else { return "The camera can't read QR codes here: paste the line into the field." }
+        output.metadataObjectTypes = [.qr]
+        let layer = AVCaptureVideoPreviewLayer(session: session)
+        layer.videoGravity = .resizeAspectFill
+        self.layer.addSublayer(layer)
+        preview = layer
+        let box = self.box
+        DispatchQueue.global(qos: .userInitiated).async { box.session.startRunning() }
+        return nil
+    }
+
+    func stop() {
+        let box = self.box
+        DispatchQueue.global(qos: .userInitiated).async { box.session.stopRunning() }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        preview?.frame = bounds
+    }
+
+    nonisolated func metadataOutput(_ output: AVCaptureMetadataOutput, didOutput metadataObjects: [AVMetadataObject], from connection: AVCaptureConnection) {
+        let texts = metadataObjects.compactMap { ($0 as? AVMetadataMachineReadableCodeObject)?.stringValue }
+        MainActor.assumeIsolated { self.took(texts) } // the delegate runs on the main queue
+    }
+
+    func took(_ texts: [String]) {
+        guard !taken, let text = texts.first(where: { $0.hasPrefix("siw-answer:") }) else { return }
+        taken = true
+        stop()
+        screen.scanning = false
+        screen.note = "Took the answer from the camera."
+        queue.async { takeAnswer(text, from: "the camera") }
+    }
+}
+
+struct ScannerPanel: UIViewRepresentable {
+    func makeUIView(context: Context) -> ScannerView {
+        let view = ScannerView()
+        if let why = view.start() {
+            DispatchQueue.main.async {
+                screen.scanning = false
+                screen.note = why
+            }
+        }
+        return view
+    }
+
+    func updateUIView(_ view: ScannerView, context: Context) {}
+
+    static func dismantleUIView(_ view: ScannerView, coordinator: ()) { view.stop() }
+}
+#endif
+#endif
+
+// MARK: - Main
+
+nonisolated(unsafe) var rtc: RtcServer?
+nonisolated(unsafe) var shownAddresses: [String]?
+nonisolated(unsafe) var signalSources: [DispatchSourceSignal] = []
+nonisolated(unsafe) var refreshTimer: DispatchSourceTimer?
+
+func profileTitle() -> String {
+    options.profile == .pairing
+        ? "Sideinstall Web relay for iPad (Swift \(relayVersion)): pairing only"
+        : "Sideinstall Web relay for iPad (Swift \(relayVersion)): full relay, this LAN only (no Tailscale)"
+}
+
+func steps() -> [String] {
+    var out = ["1. On the iPhone, on this same Wi-Fi, scan the QR code with the Camera app and open the link: the page connects to this relay."]
+    if options.profile == .pairing {
+        out.append("2. Pair in the page. When it says so, on the iPhone: Settings › Privacy & Security › Developer Mode › Pair with … (the page's name), and type the code the page shows.")
+    } else {
+        out.append("2. The page opens Settings › Connection with this relay filled in: save it. It works on this LAN only (no Tailscale): pairing, the iPhone on this network, and Apple's and the anisette servers through this device.")
+    }
+    #if canImport(PlaygroundSupport)
+    out.append("If the page shows its answer instead (a siw-answer: line and a QR code), tap Scan answer, or paste the line into the field and tap Use.")
+    out.append("Keep Swift Playgrounds open and in the foreground while the page uses this relay.")
+    #else
+    out.append("If the page shows its answer instead (a line that starts with siw-answer:), paste it here and press Enter.")
+    out.append("Keep this running while the page uses it (Ctrl+C stops it).")
+    #endif
+    return out
+}
+
+/// Prints the link and its QR code, again whenever the LAN addresses change.
+func showLink() {
+    guard let rtc else { return }
+    let addrs = linkAddresses()
+    guard addrs != shownAddresses else { return }
+    shownAddresses = addrs
+    guard !addrs.isEmpty else {
+        say("No Wi-Fi or Ethernet address on a private network yet: join the iPhone's Wi-Fi. The link appears once there is one.")
+        return
+    }
+    let base = String(options.site.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+    let route = options.profile == .pairing ? "#/devices?pair&relay=" : "#/settings?relay="
+    let link = base + route + addrs.map { "\($0):\(options.port)" }.joined(separator: ",") + "&rtc=" + rtc.state.param
+    let modules = qrModules(link)
+    say("")
+    say(profileTitle())
+    #if !canImport(PlaygroundSupport) && os(macOS)
+    say("(On a Mac this is for development and testing: run WISPProxy there, wispproxy --pairing or a full relay.)")
+    #endif
+    if let modules { print(qrText(modules, color: isatty(1) != 0), terminator: "") }
+    say(link)
+    for s in steps() { say(s) }
+    say("The link holds this relay's password: share it only with your own devices.")
+    say("")
+    #if canImport(PlaygroundSupport)
+    let title = profileTitle(), list = steps()
+    DispatchQueue.main.async {
+        screen.title = title
+        screen.modules = modules ?? []
+        screen.link = link
+        screen.steps = list
+    }
+    #endif
+}
+
+func stop(_ text: String) {
+    say(text)
+    #if canImport(PlaygroundSupport)
+    DispatchQueue.main.async { screen.title = text }
+    #else
+    exit(1)
+    #endif
+}
+
+func main() {
+    options = parseOptions()
+    let state = linkState()
+    let server = RtcServer(state: state, port: options.port)
+    rtc = server
+    queue.async {
+        server.start(ready: {
+            showLink()
+            log("Waiting for the page on UDP port \(options.port)…")
+        }, failed: { why in
+            stop("Can't start: \(why). Is another relay running on this device?")
+        })
+        // A new address (another Wi-Fi) means a new link.
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 30, repeating: 30)
+        t.setEventHandler { showLink() }
+        t.resume()
+        refreshTimer = t
+    }
+    #if !canImport(PlaygroundSupport)
+    readAnswers()
+    for sig in [SIGINT, SIGTERM] {
+        signal(sig, SIG_IGN)
+        let s = DispatchSource.makeSignalSource(signal: sig, queue: queue)
+        s.setEventHandler {
+            rtc?.shutdown()
+            queue.asyncAfter(deadline: .now() + 0.3) { exit(0) }
+        }
+        s.resume()
+        signalSources.append(s)
+    }
+    #endif
+}
+
+#if canImport(PlaygroundSupport)
+MainActor.assumeIsolated { // a playground's top level runs on the main thread
+    PlaygroundPage.current.needsIndefiniteExecution = true
+    PlaygroundPage.current.setLiveView(ScreenView(model: screen))
+}
+main()
+#else
+main()
+dispatchMain()
+#endif

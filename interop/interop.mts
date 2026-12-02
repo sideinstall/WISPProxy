@@ -5,9 +5,10 @@
 //
 // Builds wispproxy (or uses $WISPPROXY_BIN), starts it with --dev plus a test
 // config on 127.0.0.1, runs local TCP servers, and checks echo, flow control,
-// parallel streams, end of stream, close reasons and the origin check. Node 24
-// runs this file and the dialer with type stripping; the global WebSocket is
-// wrapped to send an Origin header the way a browser page does.
+// parallel streams, end of stream, close reasons, the HTTP endpoints and the
+// origin check. Node 24 runs this file and the dialer with type stripping;
+// the global WebSocket is wrapped to send an Origin header the way a browser
+// page does.
 //
 // $WISP_DIALER overrides the path of wisp-dialer.ts (default: the SideInstall
 // repository layout).
@@ -249,6 +250,11 @@ await check("status API counts the connection", async () => {
   const st = (await res.json()) as { connections: number; dev: boolean; mode: string };
   assert(res.headers.get("access-control-allow-origin") === ORIGIN, "no CORS header for the allowed origin");
   assert(st.connections >= 1 && st.dev === true && st.mode === "direct", `status ${JSON.stringify(st)}`);
+});
+
+await check("/api/peers is gone (pages ask PEERS in the session)", async () => {
+  const res = await fetch(`${base}/api/peers`, { headers: { origin: ORIGIN } });
+  assert(res.status === 404, `status ${res.status}`);
 });
 
 await check("foreign origin is refused, then the dialer reconnects", async () => {

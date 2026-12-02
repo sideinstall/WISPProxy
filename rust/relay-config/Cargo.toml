@@ -7,11 +7,14 @@ license = "MIT"
 publish = false
 
 [features]
-default = ["template-sideinstall"]
+default = ["template-sideinstall", "template-pairing"]
 # Built-in allow rules for Sideinstall Web (templates/sideinstall.toml).
 # The iOS App Store build turns this off with --no-default-features, so the app
 # carries nothing specific to that project.
 template-sideinstall = []
+# Pairing mode's rules (templates/pairing.toml): a TCP listener and mDNS
+# announcements on the LAN, nothing to connect to.
+template-pairing = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

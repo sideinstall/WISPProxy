@@ -1,9 +1,12 @@
 // Package mdns finds Apple devices on the LAN with a one-shot mDNS browse,
-// for GET /api/peers with --lan.
+// for PEERS with --lan, and resolves the mDNS names browsers show for their
+// WebRTC candidates, for the WebRTC entry's answers.
 //
 // It sends legacy unicast queries (RFC 6762 section 6.7): from an ephemeral
 // port, so responders answer straight back to it and nothing has to listen
-// on port 5353, which the host's own mDNS responder usually holds.
+// on port 5353, which the host's own mDNS responder usually holds. A host
+// firewall that lets in only replies lets these answers in too (Windows
+// Defender Firewall takes unicast responses to multicast for 3 seconds).
 package mdns
 
 import (
@@ -41,6 +44,15 @@ const (
 	DefaultWait = 1500 * time.Millisecond
 	// DefaultTTL is how long a Browser reuses a result.
 	DefaultTTL = 10 * time.Second
+	// ResolveWait is how long Resolve waits for answers at most.
+	ResolveWait = 2 * time.Second
+	// settle is how long answers are still collected once every name has
+	// an address: other interfaces' answers, and the other family's.
+	settle = 250 * time.Millisecond
+
+	// unicastResponse is the top bit of a question's class, the
+	// unicast-response ("QU") bit (RFC 6762 section 5.4).
+	unicastResponse = 0x8000
 )
 
 var (
@@ -95,9 +107,97 @@ func (b *Browser) Devices(ctx context.Context) ([]Device, error) {
 // with ctx's error if ctx ends first. It returns devices with private or
 // carrier-grade NAT IPv4 addresses, one per address.
 func Browse(ctx context.Context, wait time.Duration) ([]Device, error) {
+	rec := newRecords()
+	err := exchange(ctx, wait, ptrQuestions(), func(q *querier, id uint16, msg []byte) bool {
+		if rec.add(msg, id) {
+			_ = q.ask(id, rec.missing())
+		}
+		return false
+	})
+	if err != nil {
+		return nil, err
+	}
+	return rec.devices(), nil
+}
+
+// Resolve looks up mDNS host names, such as the <uuid>.local names
+// browsers show for their WebRTC candidates: a one-shot query for each
+// name's A and AAAA records, with the unicast-response bit, out of every
+// LAN interface (see Browse). It collects answers for wait, or for a
+// moment more once each name has an address, and gives up with ctx's error
+// if ctx ends first. The
+// result is keyed by the names as given; names nothing answered for are
+// left out. Link-local IPv6 addresses carry the zone of the interface
+// their answer came in on.
+func Resolve(ctx context.Context, names []string, wait time.Duration) (map[string][]netip.Addr, error) {
+	l := newLookup(names)
+	if len(l.questions) == 0 {
+		return nil, errors.New("no name to look up")
+	}
+	err := exchange(ctx, wait, l.questions, func(q *querier, id uint16, msg []byte) bool {
+		return l.add(msg, id, q.ifi.Name)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return l.found, nil
+}
+
+// lookup is one Resolve: its questions, and the addresses found so far.
+type lookup struct {
+	questions []dnsmessage.Question
+	asked     map[string]string // lower-case name with the root dot -> as given
+	found     map[string][]netip.Addr
+}
+
+func newLookup(names []string) *lookup {
+	l := &lookup{asked: map[string]string{}, found: map[string][]netip.Addr{}}
+	for _, n := range names {
+		fq := strings.ToLower(strings.TrimSuffix(n, ".")) + "."
+		if _, dup := l.asked[fq]; dup {
+			continue
+		}
+		for _, t := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA} {
+			if q, ok := question(fq, t); ok {
+				q.Class |= unicastResponse
+				l.questions = append(l.questions, q)
+				l.asked[fq] = n
+			}
+		}
+	}
+	return l
+}
+
+// add takes the addresses of the names asked from a response to query id
+// that came in on the interface named zone, and reports whether every
+// name has one now.
+func (l *lookup) add(msg []byte, id uint16, zone string) bool {
+	for name, addrs := range hostAddrs(msg, id) {
+		given, ok := l.asked[name]
+		if !ok {
+			continue
+		}
+		for _, a := range addrs {
+			if a.Is6() && a.IsLinkLocalUnicast() {
+				a = a.WithZone(zone)
+			}
+			if !slices.Contains(l.found[given], a) {
+				l.found[given] = append(l.found[given], a)
+			}
+		}
+	}
+	return len(l.found) == len(l.asked)
+}
+
+// exchange asks questions out of every LAN interface and hands take each
+// packet that comes back, with the querier it came to (for follow-up
+// questions) and the query's ID, until wait is over, or settle after take
+// first reports it has what it needs; it gives up with ctx's error if ctx
+// ends first.
+func exchange(ctx context.Context, wait time.Duration, questions []dnsmessage.Question, take func(q *querier, id uint16, msg []byte) (done bool)) error {
 	lans := lanInterfaces()
 	if len(lans) == 0 {
-		return nil, errors.New("no LAN interface (up, multicast-capable, not a tunnel or virtual, with a private IPv4 address)")
+		return errors.New("no LAN interface (up, multicast-capable, not a tunnel or virtual, with a private IPv4 address)")
 	}
 	id := uint16(rand.Uint32())
 	end := time.Now().Add(wait)
@@ -106,7 +206,7 @@ func Browse(ctx context.Context, wait time.Duration) ([]Device, error) {
 	for _, lan := range lans {
 		q, err := newQuerier(lan, end)
 		if err == nil {
-			if err = q.ask(id, ptrQuestions()); err != nil {
+			if err = q.ask(id, questions); err != nil {
 				q.conn.Close()
 			}
 		}
@@ -119,7 +219,7 @@ func Browse(ctx context.Context, wait time.Duration) ([]Device, error) {
 		queriers = append(queriers, q)
 	}
 	if len(queriers) == 0 {
-		return nil, firstErr
+		return firstErr
 	}
 
 	type packet struct {
@@ -148,16 +248,19 @@ func Browse(ctx context.Context, wait time.Duration) ([]Device, error) {
 		}()
 	}
 
-	rec := newRecords()
 	timer := time.NewTimer(time.Until(end))
 	defer timer.Stop()
 	var err error
+	settling := false
 collect:
 	for {
 		select {
 		case p := <-packets:
-			if rec.add(p.data, id) {
-				_ = p.from.ask(id, rec.missing())
+			if take(p.from, id, p.data) && !settling {
+				settling = true
+				if time.Until(end) > settle {
+					timer.Reset(settle)
+				}
 			}
 		case <-timer.C:
 			break collect
@@ -171,10 +274,7 @@ collect:
 		q.conn.Close()
 	}
 	wg.Wait()
-	if err != nil {
-		return nil, err
-	}
-	return rec.devices(), nil
+	return err
 }
 
 type lanInterface struct {
@@ -207,6 +307,7 @@ func lanInterfaces() []lanInterface {
 
 // querier sends queries out of one interface and reads the answers.
 type querier struct {
+	ifi   net.Interface
 	conn  *net.UDPConn
 	asked map[dnsmessage.Question]bool
 }
@@ -224,7 +325,7 @@ func newQuerier(lan lanInterface, deadline time.Time) (*querier, error) {
 	// mDNS packets carry IP TTL 255 (RFC 6762 section 11); some stacks check.
 	_ = p.SetMulticastTTL(255)
 	_ = conn.SetReadDeadline(deadline)
-	return &querier{conn: conn, asked: map[dnsmessage.Question]bool{}}, nil
+	return &querier{ifi: lan.ifi, conn: conn, asked: map[dnsmessage.Question]bool{}}, nil
 }
 
 // ask sends each question not asked on this interface yet, one per packet
@@ -271,11 +372,69 @@ func question(name string, t dnsmessage.Type) (dnsmessage.Question, bool) {
 	return dnsmessage.Question{Name: n, Type: t, Class: dnsmessage.ClassINET}, true
 }
 
-// queryPacket is a standard query with one question and no unicast-response
-// bit: legacy unicast queries get unicast answers anyway.
+// queryPacket is a standard query with one question. Legacy unicast queries
+// get unicast answers with or without the unicast-response bit; Resolve
+// sets it anyway, for responders that only look at it.
 func queryPacket(id uint16, q dnsmessage.Question) ([]byte, error) {
 	m := dnsmessage.Message{Header: dnsmessage.Header{ID: id}, Questions: []dnsmessage.Question{q}}
 	return m.Pack()
+}
+
+// hostAddrs reads the A and AAAA records of a response, from every section,
+// keyed by lower-case name: a response to query id, or an ordinary mDNS
+// response (ID 0), as a responder heeding only the unicast-response bit
+// may send. Records going away (TTL 0) are left out.
+func hostAddrs(msg []byte, id uint16) map[string][]netip.Addr {
+	var p dnsmessage.Parser
+	h, err := p.Start(msg)
+	if err != nil || !h.Response || h.ID != id && h.ID != 0 {
+		return nil
+	}
+	if err := p.SkipAllQuestions(); err != nil {
+		return nil
+	}
+	out := map[string][]netip.Addr{}
+	add := func(h dnsmessage.ResourceHeader, a netip.Addr) {
+		name := strings.ToLower(h.Name.String())
+		if !slices.Contains(out[name], a) {
+			out[name] = append(out[name], a)
+		}
+	}
+	sections := []struct {
+		header func() (dnsmessage.ResourceHeader, error)
+		skip   func() error
+	}{
+		{p.AnswerHeader, p.SkipAnswer},
+		{p.AuthorityHeader, p.SkipAuthority},
+		{p.AdditionalHeader, p.SkipAdditional},
+	}
+	for _, sec := range sections {
+		for {
+			hdr, err := sec.header()
+			if errors.Is(err, dnsmessage.ErrSectionDone) {
+				break
+			}
+			used := false
+			if err == nil && hdr.TTL != 0 {
+				switch hdr.Type {
+				case dnsmessage.TypeA:
+					if rr, err := p.AResource(); err == nil {
+						add(hdr, netip.AddrFrom4(rr.A))
+						used = true
+					}
+				case dnsmessage.TypeAAAA:
+					if rr, err := p.AAAAResource(); err == nil {
+						add(hdr, netip.AddrFrom16(rr.AAAA).Unmap())
+						used = true
+					}
+				}
+			}
+			if !used && sec.skip() != nil {
+				return out
+			}
+		}
+	}
+	return out
 }
 
 // records gathers the PTR, SRV, TXT and A records of every answer. Keys are

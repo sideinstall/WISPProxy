@@ -1,11 +1,13 @@
 // Package server is the relay's HTTP side and its Wisp sessions: the Wisp
 // WebSocket endpoint (/wisp/), which opens TCP connections the config allows
 // and, with the socket extension (docs/sockets.md), TCP listeners and UDP
-// sockets; GET /api/status and GET /api/peers. ServeChannel runs the same
-// sessions over other transports, such as the WebRTC entry's data channels.
+// sockets; with the relay information extension, PEERS and STATUS; and
+// GET /api/status, for people. ServeChannel runs the same sessions over
+// other transports, such as the WebRTC entry's data channels.
 package server
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"log"
@@ -21,8 +23,8 @@ import (
 	"github.com/sideinstall/WISPProxy/config"
 )
 
-// Version is reported by /api/status.
-const Version = "0.1.0"
+// Version is reported by STATUS and /api/status.
+const Version = "0.2.0"
 
 const (
 	// DefaultBufferPackets is the per-stream buffer advertised in the initial
@@ -46,7 +48,7 @@ type LookupFunc func(ctx context.Context, network, host string) ([]netip.Addr, e
 // the tailnet, offline, the relay's node not up yet), nil when it can.
 type ExitNodeFunc func(ctx context.Context) (name string, err error)
 
-// TailnetInfo describes the relay's own tailnet node, for /api/status.
+// TailnetInfo describes the relay's own tailnet node, for STATUS.
 type TailnetInfo struct {
 	Name string   `json:"name"`
 	IPs  []string `json:"ips"`
@@ -77,16 +79,19 @@ type Options struct {
 	Lookup LookupFunc
 	// Tailnet, if set, reports the relay's tailnet name and addresses.
 	Tailnet func() *TailnetInfo
-	// Peers lists hosts for GET /api/peers. Nil reports source "none".
+	// Peers lists hosts for PEERS. Nil reports source "none".
 	Peers PeerSource
-	// Listeners are reported by /api/status, e.g. "http 0.0.0.0:8790".
+	// Profile is reported by STATUS: ProfilePairing for a relay that only
+	// lets a page pair (--pairing); "" is ProfileFull.
+	Profile string
+	// Listeners are reported by STATUS, e.g. "http 0.0.0.0:8790".
 	Listeners []string
-	// Dev is reported by /api/status: the --dev preset is in use.
+	// Dev is reported by STATUS: the --dev preset is in use.
 	Dev bool
-	// LAN is reported by /api/status: the host's own LAN is in use (--lan),
-	// for /api/peers' mDNS browse. It doesn't change how anything is dialed.
+	// LAN is reported by STATUS: the host's own LAN is in use (--lan), for
+	// PEERS' mDNS browse. It doesn't change how anything is dialed.
 	LAN bool
-	// RTC, if set, is reported by /api/status: the WebRTC entry is on.
+	// RTC, if set, is reported by STATUS: the WebRTC entry is on.
 	RTC *RTCInfo
 	// Sockets replaces the socket extension's interface list and multicast
 	// options, for tests. The zero value uses the host's.
@@ -142,7 +147,6 @@ func New(opts Options) *Server {
 	s.mux.HandleFunc("/wisp/{$}", s.handleWisp)
 	s.mux.HandleFunc("/wisp", s.handleWisp)
 	s.mux.HandleFunc("/api/status", s.handleStatus)
-	s.mux.HandleFunc("/api/peers", s.handlePeers)
 	return s
 }
 
@@ -158,10 +162,21 @@ func (s *Server) vlogf(format string, args ...any) {
 	}
 }
 
-// Status is the body of GET /api/status.
+// Profiles in STATUS.
+const (
+	// ProfileFull is any relay but a pairing one.
+	ProfileFull = "full"
+	// ProfilePairing is a relay that only lets a page pair (--pairing): it
+	// connects nowhere for it.
+	ProfilePairing = "pairing"
+)
+
+// Status is the body of STATUS and GET /api/status.
 type Status struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
+	// Profile is ProfilePairing or ProfileFull.
+	Profile string `json:"profile"`
 	// Mode is "tailnet" when the relay is a tailnet node and dials what the
 	// tailnet owns through it, "direct" when it dials everything from the
 	// host.
@@ -182,7 +197,7 @@ type Status struct {
 	UptimeSecs  int64         `json:"uptime_secs"`
 }
 
-// ExitInfo is the exit in /api/status: {"kind":"local"}, or
+// ExitInfo is the exit in STATUS: {"kind":"local"}, or
 // {"kind":"tailscale","node":"<name>","online":true|false}.
 type ExitInfo struct {
 	// Kind is "local" (the host itself) or "tailscale" (an exit node).
@@ -192,8 +207,8 @@ type ExitInfo struct {
 	Online *bool `json:"online,omitempty"`
 }
 
-// RTCInfo describes the WebRTC entry in /api/status: its UDP port. The
-// link's credentials are never reported.
+// RTCInfo describes the WebRTC entry in STATUS: its UDP port. The link's
+// credentials are never reported.
 type RTCInfo struct {
 	Port int `json:"port"`
 }
@@ -207,6 +222,7 @@ func (s *Server) Status() Status {
 	st := Status{
 		Name:        "wispproxy",
 		Version:     Version,
+		Profile:     cmp.Or(s.opts.Profile, ProfileFull),
 		Mode:        mode,
 		Dev:         s.opts.Dev,
 		LAN:         s.opts.LAN,
@@ -238,7 +254,7 @@ func (s *Server) Status() Status {
 	return st
 }
 
-// cors lets allowed origins read API responses; nobody else gets CORS headers.
+// cors lets allowed origins read /api/status; nobody else gets CORS headers.
 func (s *Server) cors(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", "Origin")
 	if origin := r.Header.Get("Origin"); origin != "" && s.cfg.OriginAllowed(origin) {
@@ -288,7 +304,12 @@ func (s *Server) handleWisp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws.SetReadLimit(maxMessage)
-	sess := newSession(s, wsConn{ws}, remote, len(offered) > 0)
+	// The address the page reached us at, for INTERFACES' "arrived".
+	var local netip.Addr
+	if a, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+		local = addrPort(a).Addr()
+	}
+	sess := newSession(s, wsConn{ws: ws, local: local}, remote, len(offered) > 0)
 	sess.run()
 }
 

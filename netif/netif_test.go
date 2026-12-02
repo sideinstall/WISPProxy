@@ -102,6 +102,12 @@ func TestAddresses(t *testing.T) {
 	if string(b) != wantJSON {
 		t.Errorf("JSON %s", b)
 	}
+	// "arrived" only on the interface a session came in on.
+	i.Arrived = true
+	b, _ = json.Marshal([]Interface{i})
+	if string(b) != wantJSON[:len(wantJSON)-2]+`,"arrived":true}]` {
+		t.Errorf("JSON %s", b)
+	}
 }
 
 func TestListsThisHostsInterfaces(t *testing.T) {
@@ -119,5 +125,28 @@ func TestListsThisHostsInterfaces(t *testing.T) {
 	}
 	if len(OnlyLAN(list)) > len(list) {
 		t.Error("OnlyLAN")
+	}
+}
+
+func TestListsThisHostsAddresses(t *testing.T) {
+	addrs, err := Addrs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	loopback := false
+	for _, a := range addrs {
+		if !a.IsValid() || a.IsUnspecified() || a.Is4In6() {
+			t.Errorf("address %v", a)
+		}
+		if a.Is6() && a.IsLinkLocalUnicast() && a.Zone() == "" {
+			t.Errorf("link-local %v without a zone", a)
+		}
+		if !a.IsLinkLocalUnicast() && a.Zone() != "" {
+			t.Errorf("%v has a zone", a)
+		}
+		loopback = loopback || a == netip.MustParseAddr("127.0.0.1")
+	}
+	if !loopback {
+		t.Errorf("127.0.0.1 not among %v", addrs)
 	}
 }

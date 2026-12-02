@@ -1,47 +1,86 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/sideinstall/WISPProxy/config"
+	"github.com/sideinstall/WISPProxy/mdns"
 	"github.com/sideinstall/WISPProxy/netif"
 	"github.com/sideinstall/WISPProxy/rtc"
 	"github.com/sideinstall/WISPProxy/server"
 )
 
-// rtcEntry is the WebRTC entry (--rtc): its sockets, its state and the
-// server answering on them.
+// rescanEvery is how often the WebRTC entry looks at this host's addresses
+// again, to bind a socket to new ones and close those of gone ones.
+const rescanEvery = 30 * time.Second
+
+// rtcEntry is the WebRTC entry (--rtc): its sockets, one per local
+// address, its state and the server answering on them.
 type rtcEntry struct {
-	pc    net.PacketConn
 	port  int
-	host  netip.Addr // --rtc's address; invalid or unspecified: every LAN address
+	host  netip.Addr // --rtc's address; invalid: every address of this host
 	state *rtc.State
-	from  []netip.Prefix // --rtc-from; nil: local addresses
-	site  string
-	srv   *rtc.Server
+	// ephemeral: the state is this run's only (--pairing without
+	// --rtc-state).
+	ephemeral bool
+	from      []netip.Prefix // --rtc-from; nil: local addresses
+	site      string
+	page      rtc.Page
+	// pairing prints for people (--pairing): steps, the QR code and the
+	// link on stdout.
+	pairing bool
+	verbose bool
+	// answers: pages' answers are read from standard input.
+	answers bool
+	// resolve looks up the mDNS names in pages' answers.
+	resolve rtc.Resolver
+	srv     *rtc.Server
+	socks   *rtc.Sockets
+	wisp    atomic.Pointer[server.Server]
 
 	mu        sync.Mutex
 	tailnetPC net.PacketConn
+	tailnetIP netip.Addr
+	failed    map[netip.Addr]bool // binds that failed and were logged
+	printed   []netip.AddrPort    // the addresses of the link printed last
+	shown     bool                // printed (a link, or that there is none)
+	linked    bool                // a link was printed
 }
 
 func newRTCEntry(f *flags) (*rtcEntry, error) {
 	if err := rtc.CheckSite(f.site); err != nil {
 		return nil, fmt.Errorf("--site %q: %w", f.site, err)
 	}
-	e := &rtcEntry{site: f.site}
-	host, _, err := net.SplitHostPort(f.rtcAddr)
-	if err != nil {
-		return nil, err
+	e := &rtcEntry{site: f.site, page: f.linkPage, pairing: f.pairing, verbose: f.verbose, failed: map[netip.Addr]bool{}}
+	e.resolve = func(ctx context.Context, names []string) (map[string][]netip.Addr, error) {
+		return mdns.Resolve(ctx, names, mdns.ResolveWait)
+	}
+	host, portText, err := net.SplitHostPort(f.rtcAddr)
+	if err == nil {
+		e.port, err = strconv.Atoi(portText)
+	}
+	if err != nil || e.port < 0 || e.port > 65535 {
+		return nil, fmt.Errorf("%q: an address like :8791 or 192.0.2.10:8791", f.rtcAddr)
 	}
 	if host != "" {
 		if e.host, err = netip.ParseAddr(host); err != nil {
 			return nil, fmt.Errorf("%q: an address like :8791 or 192.0.2.10:8791", f.rtcAddr)
+		}
+		if e.host = e.host.Unmap(); e.host.IsUnspecified() {
+			e.host = netip.Addr{}
 		}
 	}
 	if f.rtcFrom != "" {
@@ -53,47 +92,119 @@ func newRTCEntry(f *flags) (*rtcEntry, error) {
 			e.from = append(e.from, cidr.Prefix())
 		}
 	}
-	path := f.rtcState
-	if path == "" {
-		if path, err = rtc.DefaultStatePath(); err != nil {
-			return nil, fmt.Errorf("no --rtc-state and no user config dir: %w", err)
-		}
-	}
-	var created bool
-	if e.state, created, err = rtc.LoadState(path, f.rtcRotate); err != nil {
+	if err := e.loadState(f); err != nil {
 		return nil, err
 	}
+	e.srv = rtc.NewServer(rtc.Options{
+		State: e.state,
+		From:  e.from,
+		Serve: func(ch *rtc.Channel, remote string) {
+			if s := e.wisp.Load(); s != nil {
+				s.ServeChannel(ch, remote)
+			}
+		},
+		Logf:    log.Printf,
+		Verbose: f.verbose,
+	})
+	e.socks = e.srv.Sockets(e.port)
+	addrs, err := e.localAddrs()
+	if err != nil {
+		e.close()
+		return nil, err
+	}
+	failed := e.socks.Update(addrs)
+	for _, b := range failed {
+		if rtc.AddrInUse(b) {
+			e.close()
+			return nil, fmt.Errorf("UDP port %d is in use on %s: is wispproxy (or the pairing helper) running already? --rtc :<port> picks another port", b.Port, b.Addr)
+		}
+	}
+	if len(e.socks.Addrs()) == 0 {
+		e.close()
+		if len(failed) > 0 {
+			return nil, failed[0]
+		}
+		return nil, fmt.Errorf("this host has no address to listen on")
+	}
+	e.logFailed(failed)
+	e.port = e.socks.Port()
+	return e, nil
+}
+
+// loadState reads or makes the entry's ufrag, password and certificate:
+// --rtc-state's, or with --pairing and no --rtc-state new ones for this run.
+func (e *rtcEntry) loadState(f *flags) error {
+	if f.pairing && f.rtcState == "" {
+		st, err := rtc.NewState()
+		if err != nil {
+			return err
+		}
+		e.state, e.ephemeral = st, true
+		return nil
+	}
+	path := f.rtcState
+	if path == "" {
+		var err error
+		if path, err = rtc.DefaultStatePath(); err != nil {
+			return fmt.Errorf("no --rtc-state and no user config dir: %w", err)
+		}
+	}
+	st, created, err := rtc.LoadState(path, f.rtcRotate)
+	if err != nil {
+		return err
+	}
+	e.state = st
 	if created {
 		log.Printf("WebRTC: new username, password and certificate in %s; links printed before no longer work", path)
 	} else {
 		log.Printf("WebRTC: username, password and certificate from %s (--rtc-rotate makes new ones)", path)
 	}
-	if e.pc, err = net.ListenPacket("udp", f.rtcAddr); err != nil {
-		return nil, err
-	}
-	if uc, ok := e.pc.(*net.UDPConn); ok {
-		// Every page's DTLS and SCTP come through this one socket.
-		_ = uc.SetReadBuffer(4 << 20)
-		_ = uc.SetWriteBuffer(4 << 20)
-	}
-	e.port = e.pc.LocalAddr().(*net.UDPAddr).Port
-	return e, nil
+	return nil
 }
 
-// start answers pages on the socket and prints the link.
-func (e *rtcEntry) start(srv *server.Server, f *flags, errc chan<- error) {
-	e.srv = rtc.NewServer(rtc.Options{
-		State:   e.state,
-		From:    e.from,
-		Serve:   func(ch *rtc.Channel, remote string) { srv.ServeChannel(ch, remote) },
-		Logf:    log.Printf,
-		Verbose: f.verbose,
-	})
-	go func() {
-		if err := e.srv.Serve(e.pc); err != nil {
-			errc <- fmt.Errorf("--rtc: %w", err)
+// localAddrs are the addresses to have a socket on: --rtc's, or every
+// address of this host's up interfaces.
+func (e *rtcEntry) localAddrs() ([]netip.Addr, error) {
+	if e.host.IsValid() {
+		return []netip.Addr{e.host}, nil
+	}
+	addrs, err := netif.Addrs()
+	if err != nil {
+		return nil, fmt.Errorf("listing this host's addresses: %w", err)
+	}
+	return addrs, nil
+}
+
+// logFailed logs the addresses that couldn't be bound, each once until it
+// binds or goes away: IPv4 ones, which a link may carry, and with -v the
+// rest too (an IPv6 address still being checked for duplicates, say).
+func (e *rtcEntry) logFailed(failed []*rtc.BindError) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := map[netip.Addr]bool{}
+	for _, b := range failed {
+		now[b.Addr] = true
+		if !e.failed[b.Addr] && (b.Addr.Is4() || e.verbose) {
+			log.Printf("warning: --rtc: %v (trying again every %v)", b, rescanEvery)
 		}
-	}()
+	}
+	e.failed = now
+}
+
+// describe names the entry's sockets for STATUS's listeners.
+func (e *rtcEntry) describe() string {
+	if e.host.IsValid() {
+		return netip.AddrPortFrom(e.host, uint16(e.port)).String()
+	}
+	return fmt.Sprintf(":%d (each address of this host)", e.port)
+}
+
+// start answers pages through srv, prints the link, follows this host's
+// addresses and reads pages' answers from standard input (when it is a
+// terminal or a pipe) until ctx ends.
+func (e *rtcEntry) start(ctx context.Context, srv *server.Server) {
+	e.wisp.Store(srv)
+	e.answers = answersFrom(os.Stdin)
 	from := "local addresses"
 	if e.from != nil {
 		list := make([]string, len(e.from))
@@ -102,15 +213,66 @@ func (e *rtcEntry) start(srv *server.Server, f *flags, errc chan<- error) {
 		}
 		from = strings.Join(list, ", ")
 	}
-	log.Printf("serving Wisp over WebRTC on udp %s, for pages from %s", e.pc.LocalAddr(), from)
-	e.printLink(netip.Addr{})
+	if runtime.GOOS == "windows" && !e.pairing {
+		log.Print(firewallHint)
+	}
+	if e.pairing {
+		log.Printf("waiting for the page on udp %s", e.describe())
+	} else {
+		log.Printf("serving Wisp over WebRTC on udp %s, for pages from %s", e.describe(), from)
+	}
+	e.printLink()
+	go e.follow(ctx)
+	if e.answers {
+		if !e.pairing && isTerminal(os.Stdin) {
+			log.Printf("WebRTC: if this host's firewall keeps a page out, the page shows a line starting with siw-answer: paste it here and press Enter")
+		}
+		go e.readAnswers(ctx, os.Stdin)
+	}
+}
+
+// readAnswers reads pages' answers from r (docs/sockets.md, "Answer") and
+// knocks on each page's addresses, until r ends.
+func (e *rtcEntry) readAnswers(ctx context.Context, r io.Reader) {
+	readFromBackground()
+	readAnswers(r, func(a *rtc.Answer) { e.takeAnswer(ctx, a) }, log.Printf)
+}
+
+// takeAnswer knocks on the page's addresses with its answer, in the
+// background: the page's own checks get through this host's firewall
+// afterwards, and its certificate must be the answer's.
+func (e *rtcEntry) takeAnswer(ctx context.Context, a *rtc.Answer) {
+	go e.socks.Knock(ctx, a, e.resolve)
+}
+
+// follow binds a socket to each new address of this host and closes those
+// of gone ones, every rescanEvery, and prints the link again when its
+// addresses change. With an address in --rtc, it binds that one again if
+// its socket failed.
+func (e *rtcEntry) follow(ctx context.Context) {
+	t := time.NewTicker(rescanEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		addrs, err := e.localAddrs()
+		if err != nil {
+			log.Printf("warning: --rtc: %v", err)
+			continue
+		}
+		e.logFailed(e.socks.Update(addrs))
+		e.printLink()
+	}
 }
 
 // addTailnet answers pages on the tailnet node's IPv4 too, and prints the
 // link with it: tsnet's own network stack, not the host's, carries the
 // tailnet's UDP.
 func (e *rtcEntry) addTailnet(node *tailnetNode) {
-	if e.host.IsValid() && !e.host.IsUnspecified() {
+	if e.host.IsValid() {
 		return
 	}
 	var ip netip.Addr
@@ -125,13 +287,13 @@ func (e *rtcEntry) addTailnet(node *tailnetNode) {
 	if !ip.IsValid() {
 		return
 	}
-	pc, err := node.ts.ListenPacket("udp4", netip.AddrPortFrom(ip, uint16(e.port)).String())
+	pc, err := node.listenPacket("udp4", netip.AddrPortFrom(ip, uint16(e.port)).String())
 	if err != nil {
 		log.Printf("warning: --rtc on the tailnet: %v", err)
 		return
 	}
 	e.mu.Lock()
-	e.tailnetPC = pc
+	e.tailnetPC, e.tailnetIP = pc, ip
 	e.mu.Unlock()
 	go func() {
 		if err := e.srv.Serve(pc); err != nil {
@@ -139,15 +301,15 @@ func (e *rtcEntry) addTailnet(node *tailnetNode) {
 		}
 	}()
 	log.Printf("serving Wisp over WebRTC on the tailnet too (udp %s)", pc.LocalAddr())
-	e.printLink(ip)
+	e.printLink()
 }
 
-// addrs are the link's addresses: --rtc's own, or the LAN interfaces'
-// IPv4 addresses, and the tailnet's.
-func (e *rtcEntry) addrs(tailnet netip.Addr) []netip.AddrPort {
+// linkAddrs are the link's addresses: --rtc's own, or the IPv4 addresses
+// of the LAN interfaces that have a socket, and the tailnet's.
+func (e *rtcEntry) linkAddrs() []netip.AddrPort {
 	port := uint16(e.port)
-	if e.host.IsValid() && !e.host.IsUnspecified() {
-		return []netip.AddrPort{netip.AddrPortFrom(e.host.Unmap(), port)}
+	if e.host.IsValid() {
+		return []netip.AddrPort{netip.AddrPortFrom(e.host, port)}
 	}
 	var out []netip.AddrPort
 	lans, err := netif.LAN()
@@ -156,33 +318,63 @@ func (e *rtcEntry) addrs(tailnet netip.Addr) []netip.AddrPort {
 	}
 	for _, lan := range lans {
 		for _, a := range lan.IPv4() {
-			out = append(out, netip.AddrPortFrom(a, port))
+			if e.socks.Has(a) {
+				out = append(out, netip.AddrPortFrom(a, port))
+			}
 		}
 	}
+	e.mu.Lock()
+	tailnet := e.tailnetIP
+	e.mu.Unlock()
 	if tailnet.IsValid() {
 		out = append(out, netip.AddrPortFrom(tailnet, port))
 	}
 	return out
 }
 
-// printLink logs the link and draws its QR code on stderr.
-func (e *rtcEntry) printLink(tailnet netip.Addr) {
-	addrs := e.addrs(tailnet)
-	if len(addrs) == 0 {
-		log.Printf("warning: --rtc: no LAN interface (up, multicast, not a tunnel, with a private IPv4 address), so the link has no address yet")
+// printLink prints the link and its QR code, unless its addresses are the
+// ones printed last: in pairing mode with the steps to pair, on stdout;
+// otherwise in the log, the QR code on stderr. Without an address it says
+// so, and the link comes once there is one.
+func (e *rtcEntry) printLink() {
+	addrs := e.linkAddrs()
+	e.mu.Lock()
+	same := e.shown && slices.Equal(addrs, e.printed)
+	again := e.linked
+	if !same {
+		e.printed, e.shown = addrs, true
+		e.linked = e.linked || len(addrs) > 0
 	}
-	link := rtc.Link(e.site, addrs, e.state)
-	log.Printf("WebRTC link; it holds the entry's password, so share it only like one:\n  %s", link)
-	if qr, err := rtc.QR(link); err == nil {
+	e.mu.Unlock()
+	if same {
+		return
+	}
+	if len(addrs) == 0 {
+		if e.pairing {
+			printNoAddress(os.Stdout)
+		} else {
+			log.Printf("warning: --rtc: no LAN interface (up, multicast, not a tunnel, with a private IPv4 address) yet, so no link: it is printed once one comes up")
+		}
+		return
+	}
+	link := rtc.Link(e.site, e.page, addrs, e.state)
+	if e.pairing {
+		printPairingLink(os.Stdout, link, again, e.ephemeral, e.answers)
+		return
+	}
+	what := "WebRTC link"
+	if again {
+		what = "WebRTC link, with the addresses this host has now"
+	}
+	log.Printf("%s; it holds the entry's password, so share it only like one:\n  %s", what, link)
+	if qr, err := rtc.QR(link, colors(os.Stderr)); err == nil {
 		fmt.Fprint(os.Stderr, qr)
 	}
 }
 
 func (e *rtcEntry) close() {
-	if e.srv != nil {
-		e.srv.Close()
-	}
-	e.pc.Close()
+	e.srv.Close()
+	e.socks.Close()
 	e.mu.Lock()
 	if e.tailnetPC != nil {
 		e.tailnetPC.Close()

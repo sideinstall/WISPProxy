@@ -81,7 +81,8 @@ func (st *stream) refuse(reason byte, format string, args ...any) (byte, error) 
 }
 
 // handleInterfaces answers an INTERFACES request with the host's
-// interfaces as JSON.
+// interfaces as JSON, the one holding the address the session came in on
+// marked "arrived".
 func (s *session) handleInterfaces(p wisp.Packet) {
 	if !s.sockets || p.Stream != 0 {
 		return
@@ -91,15 +92,32 @@ func (s *session) handleInterfaces(p wisp.Packet) {
 		if err != nil {
 			s.srv.logf("INTERFACES from %s: %v", s.remote, err)
 		}
-		if list == nil {
-			list = []netif.Interface{}
-		}
+		list = markArrived(list, s.conn.Local())
 		b, err := json.Marshal(list)
 		if err != nil {
 			b = []byte("[]")
 		}
 		_ = s.write(wisp.MarshalInterfaces(b))
 	}()
+}
+
+// markArrived copies list with the first interface holding local marked
+// Arrived: the one the session came in through. None when local is
+// unknown, unspecified, or on no listed interface (a tailnet node's own
+// network stack, a reverse proxy on loopback).
+func markArrived(list []netif.Interface, local netip.Addr) []netif.Interface {
+	out := make([]netif.Interface, len(list))
+	copy(out, list)
+	if !local.IsValid() || local.IsUnspecified() {
+		return out
+	}
+	for i := range out {
+		if out[i].Has(local) {
+			out[i].Arrived = true
+			break
+		}
+	}
+	return out
 }
 
 // bindPlan is what a listener or socket binds: the address, and per address

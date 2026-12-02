@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,10 +35,17 @@ type conn interface {
 	// that itself.
 	Ping(ctx context.Context) error
 	Close()
+	// Local is the local address the client reached the relay at, for
+	// INTERFACES' "arrived"; invalid when unknown.
+	Local() netip.Addr
 }
 
-// wsConn is a WebSocket; text messages are skipped.
-type wsConn struct{ ws *websocket.Conn }
+// wsConn is a WebSocket; text messages are skipped. local is the TCP
+// connection's local address.
+type wsConn struct {
+	ws    *websocket.Conn
+	local netip.Addr
+}
 
 func (c wsConn) Read(ctx context.Context) ([]byte, error) {
 	for {
@@ -56,10 +65,13 @@ func (c wsConn) Write(ctx context.Context, msg []byte) error {
 
 func (c wsConn) Ping(ctx context.Context) error { return c.ws.Ping(ctx) }
 func (c wsConn) Close()                         { _ = c.ws.CloseNow() }
+func (c wsConn) Local() netip.Addr              { return c.local }
 
 // Channel carries a Wisp session over something other than the WebSocket
 // endpoint, such as a WebRTC data channel: one Wisp packet per message, and
-// always Wisp v2 (ServeChannel).
+// always Wisp v2 (ServeChannel). A Channel that also has a
+// LocalAddr() net.Addr method names the local address the client reached
+// the relay at, which INTERFACES marks as "arrived".
 type Channel interface {
 	// ReadMessage returns the next message; an error ends the session.
 	ReadMessage(ctx context.Context) ([]byte, error)
@@ -78,6 +90,15 @@ func (c channelConn) Write(ctx context.Context, msg []byte) error { return c.ch.
 func (c channelConn) Ping(context.Context) error                  { return nil }
 func (c channelConn) Close()                                      { _ = c.ch.Close() }
 
+func (c channelConn) Local() netip.Addr {
+	if l, ok := c.ch.(interface{ LocalAddr() net.Addr }); ok {
+		if a := l.LocalAddr(); a != nil {
+			return addrPort(a).Addr()
+		}
+	}
+	return netip.Addr{}
+}
+
 // session is one Wisp connection carrying many streams: a WebSocket, or a
 // Channel.
 type session struct {
@@ -87,9 +108,14 @@ type session struct {
 	v2     bool
 	buffer uint32 // packets per stream, advertised in the initial CONTINUE
 
-	// sockets: both sides listed the socket extension (Wisp v2 only). Set
-	// by the handshake, before the read loop.
-	sockets bool
+	// sockets: both sides listed the socket extension; relayInfo: the
+	// relay information extension (Wisp v2 only). Set by the handshake,
+	// before the read loop.
+	sockets   bool
+	relayInfo bool
+	// infoRequests carries PEERS and STATUS requests to infoLoop, which
+	// answers them one at a time, in order.
+	infoRequests chan byte
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -118,6 +144,8 @@ func newSession(srv *Server, c conn, remote string, v2 bool) *session {
 		cancel:     cancel,
 		streams:    map[uint32]*stream{},
 		nextServer: wisp.ServerStreamBit,
+
+		infoRequests: make(chan byte, 16),
 	}
 }
 
@@ -142,6 +170,9 @@ func (s *session) run() {
 		return
 	}
 	go s.keepalive()
+	if s.relayInfo {
+		go s.infoLoop()
+	}
 
 	for {
 		msg, err := s.conn.Read(s.ctx)
@@ -166,6 +197,8 @@ func (s *session) run() {
 			s.handleSockopt(p)
 		case wisp.TypeInterfaces:
 			s.handleInterfaces(p)
+		case wisp.TypePeers, wisp.TypeStatus:
+			s.handleInfoRequest(p)
 		default:
 			// CONTINUE and INFO from a client mean nothing here, and other
 			// types are unknown.
@@ -179,6 +212,7 @@ func (s *session) handshakeV2() error {
 	info := wisp.Info{Major: 2, Minor: 0, Extensions: []wisp.Extension{
 		{ID: wisp.ExtStreamOpenConfirm, Data: []byte{}},
 		wisp.SocketsInfo(),
+		wisp.RelayInfo(),
 	}}
 	if err := s.write(wisp.MarshalInfo(info)); err != nil {
 		return err
@@ -208,6 +242,10 @@ func (s *session) handshakeV2() error {
 			s.sockets = theirs.HasSockets()
 			if s.sockets {
 				s.srv.vlogf("connection from %s: socket extension on", s.remote)
+			}
+			s.relayInfo = theirs.HasRelayInfo()
+			if s.relayInfo {
+				s.srv.vlogf("connection from %s: relay information extension on", s.remote)
 			}
 			return nil
 		case wisp.TypeClose:
@@ -420,6 +458,53 @@ func (s *session) handleSockopt(p wisp.Packet) {
 		return
 	}
 	st.enqueue(inbound{opt: true, b: p.Payload})
+}
+
+// handleInfoRequest queues a PEERS or STATUS request for infoLoop. Without
+// the relay information extension, or on a stream other than 0, it is
+// ignored. A client that asks faster than they are answered waits here.
+func (s *session) handleInfoRequest(p wisp.Packet) {
+	if !s.relayInfo || p.Stream != 0 {
+		return
+	}
+	select {
+	case s.infoRequests <- p.Type:
+	case <-s.ctx.Done():
+	}
+}
+
+// infoLoop answers PEERS and STATUS requests in the order they came:
+// a PEERS that browses the LAN for a while holds back the STATUS after it.
+func (s *session) infoLoop() {
+	for {
+		var typ byte
+		select {
+		case typ = <-s.infoRequests:
+		case <-s.ctx.Done():
+			return
+		}
+		var body any
+		switch typ {
+		case wisp.TypePeers:
+			ctx, cancel := context.WithTimeout(s.ctx, peersTimeout)
+			list := s.srv.Peers(ctx)
+			cancel()
+			if list.Error != "" {
+				s.srv.vlogf("PEERS from %s: %s: %s", s.remote, list.Source, list.Error)
+			}
+			body = list
+		case wisp.TypeStatus:
+			body = s.srv.Status()
+		}
+		b, err := json.Marshal(body)
+		if err != nil {
+			s.srv.logf("answering 0x%02x from %s: %v", typ, s.remote, err)
+			b = []byte("{}")
+		}
+		if s.write(wisp.Packet{Type: typ, Payload: b}.Marshal()) != nil {
+			return
+		}
+	}
 }
 
 func targetString(c wisp.Connect) string {

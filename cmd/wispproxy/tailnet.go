@@ -1,3 +1,5 @@
+//go:build !no_tailnet
+
 package main
 
 import (
@@ -21,6 +23,10 @@ import (
 
 	"github.com/sideinstall/WISPProxy/server"
 )
+
+// tailnetBuilt: this build has the tailnet (it wasn't built with
+// -tags no_tailnet).
+const tailnetBuilt = true
 
 // refreshInterval is how often the node's subnet routes and exit node are
 // looked at again.
@@ -113,6 +119,18 @@ func (n *tailnetNode) listen(ctx context.Context, certs *certFiles) (net.Listene
 func (n *tailnetNode) info() *server.TailnetInfo {
 	return n.self.Load()
 }
+
+// dial connects through the node: a server.DialFunc.
+func (n *tailnetNode) dial(ctx context.Context, network, address string) (net.Conn, error) {
+	return n.ts.Dial(ctx, network, address)
+}
+
+// listenPacket listens for UDP on the node's own network stack.
+func (n *tailnetNode) listenPacket(network, address string) (net.PacketConn, error) {
+	return n.ts.ListenPacket(network, address)
+}
+
+func (n *tailnetNode) close() { n.ts.Close() }
 
 // configure accepts the subnet routes other nodes advertise, so dials to
 // them go through the node (tsnet doesn't by default), and sets or clears

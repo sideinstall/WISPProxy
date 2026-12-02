@@ -9,8 +9,13 @@
 // answers it and checks in. The answer never comes back and isn't needed:
 // an ICE-lite peer only answers checks, which are signed with its password;
 // DTLS runs with the proxy as the server; the data channel is pre-negotiated
-// (id 0). One UDP socket serves every page, told apart by address (RFC 7983
-// for STUN and DTLS) and by the page's ufrag.
+// (id 0). A Server reads any number of UDP sockets (Serve), usually one per
+// local address (Sockets), and tells pages apart by address (RFC 7983 for
+// STUN and DTLS) and by the page's ufrag.
+//
+// When the proxy's host lets nothing in, the page shows its answer after
+// all, as a line to paste (ParseAnswer): the proxy then knocks first
+// (Sockets.Knock), and checks the page's certificate against it.
 //
 // DTLS, SCTP and the data channel are pion's (github.com/pion).
 package rtc
@@ -93,6 +98,8 @@ type Server struct {
 	paths  map[path]*peer   // addresses that passed a check
 	ended  map[string]time.Time
 	logged map[string]time.Time // refusals logged lately
+	pins   map[string]pin       // answers' fingerprints, by the page's ufrag
+	knocks map[[stun.TransactionIDSize]byte]knock
 }
 
 // socket is one UDP socket the server reads from.
@@ -129,6 +136,8 @@ func NewServer(opts Options) *Server {
 		paths:  map[path]*peer{},
 		ended:  map[string]time.Time{},
 		logged: map[string]time.Time{},
+		pins:   map[string]pin{},
+		knocks: map[[stun.TransactionIDSize]byte]knock{},
 	}
 	go s.watch()
 	return s
@@ -260,11 +269,19 @@ func (s *Server) handle(sock *socket, from netip.AddrPort, b []byte) {
 // handleSTUN answers a binding request whose USERNAME starts with our ufrag
 // and a colon and whose MESSAGE-INTEGRITY checks out with our password,
 // with XOR-MAPPED-ADDRESS, MESSAGE-INTEGRITY and FINGERPRINT. The page's
-// ufrag, after the colon, tells pages apart.
+// ufrag, after the colon, tells pages apart. Responses to knocks are
+// logged.
 func (s *Server) handleSTUN(sock *socket, from netip.AddrPort, b []byte) {
 	st := s.opts.State
 	m := &stun.Message{Raw: bytes.Clone(b)}
-	if err := m.Decode(); err != nil || m.Type != stun.BindingRequest {
+	if err := m.Decode(); err != nil {
+		return
+	}
+	if m.Type == stun.BindingSuccess || m.Type == stun.BindingError {
+		s.knockAnswered(from, m)
+		return
+	}
+	if m.Type != stun.BindingRequest {
 		return
 	}
 	var user stun.Username
@@ -384,6 +401,16 @@ func (s *Server) watch() {
 				delete(s.logged, k)
 			}
 		}
+		for u, p := range s.pins {
+			if now.After(p.until) {
+				delete(s.pins, u)
+			}
+		}
+		for id, k := range s.knocks {
+			if now.After(k.until) {
+				delete(s.knocks, id)
+			}
+		}
 		s.mu.Unlock()
 		for _, p := range silent {
 			s.logf("WebRTC: %s went silent, closing", p.remote)
@@ -409,11 +436,13 @@ func (p *peer) dtlsOptions() []dtls.ServerOption {
 	st := p.srv.opts.State
 	return []dtls.ServerOption{
 		dtls.WithCertificates(st.Cert),
-		// As WebRTC does: the page must show a certificate, but it isn't
-		// checked. The page's answer, with its fingerprint, never comes
-		// back; the link's password, checked with every STUN request, is
-		// the credential.
+		// As WebRTC does: the page must show a certificate. It is checked
+		// only against a page's answer that was pasted (Sockets.Knock);
+		// otherwise the answer, with its fingerprint, never comes back, and
+		// the link's password, checked with every STUN request, is the
+		// credential.
 		dtls.WithClientAuth(dtls.RequireAnyClientCert),
+		dtls.WithVerifyPeerCertificate(p.verifyCertificate),
 		dtls.WithExtendedMasterSecret(dtls.RequireExtendedMasterSecret),
 		// Browsers may offer SRTP even for data channels alone; agreeing on
 		// a profile costs nothing.
@@ -686,6 +715,16 @@ func (c *Channel) WriteMessage(ctx context.Context, msg []byte) error {
 	}
 	_, err := c.dc.WriteDataChannel(msg, false)
 	return err
+}
+
+// LocalAddr is the local address the page reaches the proxy at: the
+// address of the socket its checks are answered on, the one it nominated
+// or used last. A socket bound to the unspecified address gives that.
+func (c *Channel) LocalAddr() net.Addr {
+	if at := c.pconn.path.Load(); at != nil {
+		return at.sock.pc.LocalAddr()
+	}
+	return c.pconn.local
 }
 
 // Close ends the channel: an SCTP ABORT and a DTLS close_notify tell the
