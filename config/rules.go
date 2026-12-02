@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 // PortRange is an inclusive port range; a single port is a range of one.
@@ -227,13 +228,52 @@ func publicV6(b [16]byte) bool {
 	return seg(0)&0xe000 == 0x2000 && !(seg(0) == 0x2001 && seg(1) == 0x0db8)
 }
 
+// hostSubnets are the networks this host's own interfaces are on, set by
+// the command (SetHostSubnets) and kept current as they change.
+var hostSubnets atomic.Pointer[[]netip.Prefix]
+
+// SetHostSubnets sets the networks this host's own interfaces are on: their
+// addresses count as local too, so a LAN that hands out public addresses (a
+// campus Wi-Fi, say) works like a private one. Networks wider than /8 (IPv4)
+// or /32 (IPv6), and loopback, are left out. Nil: none (a host that can't
+// list its interfaces, such as iSH).
+func SetHostSubnets(nets []netip.Prefix) {
+	var keep []netip.Prefix
+	for _, p := range nets {
+		p = netip.PrefixFrom(p.Addr().Unmap().WithZone(""), p.Bits()).Masked()
+		wide := p.Addr().Is4() && p.Bits() < 8 || p.Addr().Is6() && p.Bits() < 32
+		if !p.IsValid() || wide || p.Addr().IsLoopback() {
+			continue
+		}
+		keep = append(keep, p)
+	}
+	hostSubnets.Store(&keep)
+}
+
+// InHostSubnet reports whether ip is on one of this host's own networks
+// (SetHostSubnets).
+func InHostSubnet(ip netip.Addr) bool {
+	nets := hostSubnets.Load()
+	if nets == nil {
+		return false
+	}
+	ip = ip.Unmap().WithZone("")
+	for _, p := range *nets {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
 // IsLocalAddress reports whether ip is a "local" address: private (RFC 1918,
 // ULA fc00::/7, which holds the tailnet's IPv6 range), link-local,
-// carrier-grade NAT (100.64.0.0/10, also the tailnet's IPv4 range) or
-// loopback. It is the default `from` of allow.listen rules.
+// carrier-grade NAT (100.64.0.0/10, also the tailnet's IPv4 range),
+// loopback, or on one of this host's own networks (SetHostSubnets). It is
+// the default `from` of allow.listen rules.
 func IsLocalAddress(ip netip.Addr) bool {
 	ip = ip.Unmap().WithZone("")
-	if ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLoopback() {
+	if ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLoopback() || InHostSubnet(ip) {
 		return true
 	}
 	if ip.Is4() {

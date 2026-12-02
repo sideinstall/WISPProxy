@@ -105,7 +105,7 @@ func TestAnswersFrom(t *testing.T) {
 // (here by a stand-in for mDNS), and the page knocked on from the entry's
 // socket with checks signed with the page's password.
 func TestEntryTakesAnswers(t *testing.T) {
-	f, err := parse(t, "--pairing", "--rtc", "127.0.0.1:0")
+	f, err := parse(t, "--out", "pair", "--rtc", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}

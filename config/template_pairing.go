@@ -2,8 +2,9 @@
 
 package config
 
-// The `pairing` template: pairing mode's rules (wispproxy --pairing). Leave
-// it out with `go build -tags no_pairing_template`; --pairing then fails.
+// The `pairing` template: the rules of a relay that only lets a page pair
+// (wispproxy --out pair). Leave it out with `go build -tags
+// no_pairing_template`; --out pair then fails.
 
 import _ "embed"
 

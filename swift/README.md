@@ -8,21 +8,24 @@ that helper's, and the old SIWH link is gone: the data channel carries Wisp
 v2 with WISPProxy's socket extension (`0xF0`) and relay information
 extension (`0xF1`), as [docs/sockets.md](../docs/sockets.md) describes.
 
-On a Mac, run WISPProxy instead (`wispproxy --pairing`, or a full relay).
+On a Mac, run WISPProxy instead (`wispproxy`, with the same three settings).
 The Swift file runs on a Mac too, but only for development and testing.
 
 ## On an iPad
 
-1. Put the iPad on the iPhone's Wi-Fi.
-2. In Swift Playgrounds, make a new playground, paste the whole file in,
-   and pick the profile at the top (`chosenProfile`).
-3. Run it, and allow Local Network access when asked.
-4. Scan the QR code it shows with the iPhone's camera. The page opens and
-   connects to the relay. If the page shows its answer instead (a line
-   that starts with `siw-answer:` and a QR code), tap **Scan answer** and
-   point the iPad's camera at that QR code, or paste the line into the
-   field and tap **Use** (see "The page's answer" below).
-5. Keep Swift Playgrounds open and in the foreground while the page uses
+1. In Swift Playgrounds, make a new playground, paste the whole file in,
+   and set the three settings at the top (below), or keep the defaults:
+   installing onto an iPhone next to the iPad.
+2. Run it, and allow Local Network access when asked.
+3. For an iPhone next to the iPad (on the same Wi-Fi): scan the QR code it
+   shows with the iPhone's camera. The page opens and connects to the
+   relay. If the page shows its answer instead (a line that starts with
+   `siw-answer:` and a QR code), tap **Scan answer** and point the iPad's
+   camera at that QR code, or paste the line into the field and tap
+   **Use** (see "The page's answer" below). For this iPad itself
+   (`.thisDevice`): tap **Open** (or **Copy link**) and use it in Safari,
+   as below.
+4. Keep Swift Playgrounds open and in the foreground while the page uses
    the relay. In the background iPadOS suspends it and the page loses the
    connection.
 
@@ -30,16 +33,20 @@ The settings at the top of the file:
 
 | Setting | Default | What it does |
 |---|---|---|
-| `chosenProfile` | `.pairing` | `.pairing` or `.full`, below |
+| `chosenOutbound` | `.sign` | what it does for the page: `.pair` (pairing only; it connects nowhere), `.sign` (pairing and installing), `.full` (anything, anywhere: for debugging). Rules of your own: edit `dialPlan()` |
+| `chosenInbound` | `.lan` | whom it serves (its WebRTC checks, and connections to the page's listeners): `.thisDevice` (this iPad: loopback, its own addresses, and 10.7.0.1), `.lan` (any local address, and the networks this device's own interfaces are on, so a LAN with public addresses works too), or `.cidrs(["192.168.1.0/24"])` |
+| `chosenICE` | `nil` | the link's password: `.random` (new on every run) or `.fixed` (kept in this app's UserDefaults, so the link keeps working); `nil` is `.fixed` for `.thisDevice`, `.random` otherwise |
 | `chosenPort` | `50891` | the UDP port the page connects to |
-| `chosenKeepLink` | `nil` | keep the link from run to run (in this app's UserDefaults); `nil` keeps it for `.full` and makes a new one on every run for `.pairing` |
 
-The link (and its QR code) holds the relay's ICE password: whoever has it
-can use the relay from the LAN. Share it only with your own devices.
+The same settings as [WISPProxy's](../README.md#sideinstall-web-relay---out---in---ice)
+`--out`, `--in` and `--ice`, with the same STATUS `outbound` and `inbound`.
+The link (and its QR code) holds the relay's ICE password: whoever has it,
+from an address the relay serves, can use the relay. Share it only with
+your own devices.
 
-### Profiles
+### What it does for the page
 
-- **Pairing only** (STATUS `profile: "pairing"`): exactly WISPProxy's
+- **`.pair`** (STATUS `outbound: "pair"`): exactly WISPProxy's
   `pairing` template. TCP listeners on any address, on port 50890 or one
   the system picks (port 0), taking connections from local addresses only
   (private, link-local, carrier-grade NAT, loopback); IPv4 UDP sockets on
@@ -49,7 +56,7 @@ can use the relay from the LAN. Share it only with your own devices.
   page uses it for pairing only, beside its own connection. In the page,
   pair; when it says so, on the iPhone open Settings › Privacy & Security ›
   Developer Mode › Pair with … and type the code the page shows.
-- **Full relay** (`profile: "full"`): pairing's rules, plus outgoing TCP
+- **`.sign`** (`outbound: "sign"`): pairing's rules, plus outgoing TCP
   (stream type 1) to
   - private and carrier-grade NAT IPv4, ULA and link-local IPv6
     addresses, ports 49152-65535 except 62078 (the iPhone's pairing and
@@ -63,6 +70,35 @@ can use the relay from the LAN. Share it only with your own devices.
   The link opens `#/settings?relay=…&rtc=…`: the page takes the relay as
   its connection. It works on the iPad's LAN only: there is no tailnet.
 
+### Installing onto this iPad, or onto an iPhone next to it
+
+`.sign` serves both; the page tells them apart by STATUS `session` (the
+relay's address and the page's) and picks the device's address:
+
+- **Onto this iPad** (`.thisDevice`; the page runs in Safari on the same
+  iPad). A device's
+  services take connections from outside only, so the relay reaches the
+  iPad through [LocalDevVPN](https://apps.apple.com/app/id6755608044),
+  which loops `10.7.0.1` back to the device through its tunnel; `.sign`'s
+  rule covers it (a private address, ports 49152-65535). The link lists
+  `10.7.0.1` first and keeps its password (`.fixed`), so Safari's saved
+  connection keeps working on every network while LocalDevVPN is
+  connected: no QR code, no copying the next time. Connect LocalDevVPN on
+  the iPad, and keep Swift Playgrounds and Safari side by side (Split
+  View): a playground in the background is suspended. Pair through the
+  relay first ("Direct" in the page: it announces by unicast to the iPad
+  itself), and the page then reaches the iPad at 10.7.0.1. Other devices
+  can't use the relay.
+- **Onto an iPhone on the same Wi-Fi** (`.lan`, the default; the page runs
+  on the iPhone): the
+  page reaches the iPhone at the Wi-Fi address the relay sees it come from;
+  no VPN on either. The iPad stays on Swift Playgrounds meanwhile.
+
+The relay's work is native here (DTLS with CryptoKit's AES-GCM), so it is
+much faster than WISPProxy's 32-bit build running in iSH on an iPhone,
+which an iPhone, without Swift Playgrounds, has to use to install onto
+itself.
+
 ### Untested on an iPad
 
 The file type-checks for iOS 15 and later (Swift 5 and Swift 6 language
@@ -73,7 +109,7 @@ Swift Playgrounds on an iPad, nor used from a real Safari on a real iPhone.
   nothing is announced.
 - **Bonjour and NSBonjourServices**: Bonjour is needed only for
   announcements to `224.0.0.251` (the page's broadcast mode), for PEERS in
-  a full relay, and for resolving `.local` candidates of the page's
+  `.sign`, and for resolving `.local` candidates of the page's
   answer; unicast announcing (below) doesn't use it. iPadOS may refuse
   Bonjour registrations and browses for service types an app doesn't
   declare in `NSBonjourServices`, and a playground may have no way to
@@ -82,13 +118,16 @@ Swift Playgrounds on an iPad, nor used from a real Safari on a real iPhone.
   announcement failed. An App project in Swift Playgrounds can declare the
   Local Network capability with these Bonjour types (also untested):
   `_remotepairing-pairable-host._tcp` (announcing for pairing), and for
-  PEERS in a full relay `_remotepairing._tcp`,
+  PEERS with `.sign` `_remotepairing._tcp`,
   `_remotepairing-manual-pairing._tcp` and `_apple-mobdev2._tcp`.
 - **Unicast to an iPhone's port 5353**: untested from an iPad. iOS's
   mDNSResponder takes an mDNS response sent by plain unicast to the
   iPhone's own address when it comes from the iPhone's subnet within 2 s
   of its QU query (the page sends one every second). That needs only Local
   Network access: no Bonjour, no multicast entitlement.
+- **Installing onto this iPad**: reaching the iPad's own services at
+  10.7.0.1 through LocalDevVPN, and Split View keeping the playground
+  running while Safari is in front, are untested.
 - **Foreground**: the relay stops when Swift Playgrounds leaves the
   foreground or the iPad locks.
 - **Camera** (Scan answer): asked for only when you tap the button. A
@@ -130,28 +169,31 @@ It logs the candidates, resolved or not, and never the password.
 ## On a Mac (development and testing)
 
 ```sh
-swift wisp-relay.swift                  # pairing only
-swift wisp-relay.swift --full           # full relay
+swift wisp-relay.swift                  # pairing and installing, for the LAN
+swift wisp-relay.swift --out pair       # pairing only
+swift wisp-relay.swift --in self        # for this device alone, its link kept
 swift wisp-relay.swift --help
 swiftc -O -o wisp-relay wisp-relay.swift && ./wisp-relay   # faster
 ```
 
-Options: `--pairing`, `--full`, `--port N`, `--site URL` (or `$SIW_SITE`;
+Options: `--out pair|sign|full`, `--in self|lan|CIDRs`, `--ice
+random|fixed`, `--port N`, `--site URL` (or `$SIW_SITE`;
 the default is the site this copy was published on: the
 `// published-site` line, which the site's publish script rewrites),
-`--rtc-state FILE` (keep the link in a file, for tests), `--rtc-fresh` (a
-new link, kept nowhere), `--rtc-rotate` (a new link, kept), `-v` (log every
-stream). Without `--rtc-state`, a full relay keeps its link in UserDefaults,
-as on the iPad. The state is WISPProxy's `rtc.json` format (`ufrag`, `pwd`,
+`--rtc-state FILE` (keep the link in a file, for tests; fixed unless
+`--ice random`), `--rtc-rotate` (a new link, kept), `-v` (log every
+stream). With `--ice fixed` and no `--rtc-state`, the link is kept in
+UserDefaults, as on the iPad. The state is WISPProxy's `rtc.json` format (`ufrag`, `pwd`,
 `key` as PKCS #8 PEM, `cert` as PEM).
 
-It prints the link, a QR code, which profile runs, the steps, and a log of
+It prints the link, a QR code (none for `--in self`), what it does and for
+whom, the steps, and a log of
 pages, refusals, unicast destinations and Bonjour registrations (never
 payload bytes), for example:
 
 ```
-Sideinstall Web relay for iPad (Swift 1.0.0): pairing only
-(On a Mac this is for development and testing: run WISPProxy there, wispproxy --pairing or a full relay.)
+Sideinstall Web relay (Swift 1.0.0): pairing only, for this LAN
+(On a Mac this is for development and testing: run WISPProxy there, with the same --out, --in and --ice.)
 https://sideinstall.github.io/#/devices?pair&relay=192.0.2.10:50891&rtc=…
 08:10:00 Page 1 connected from 192.0.2.23.
 08:10:01 Announcing "Sideinstall Web" (_remotepairing-pairable-host._tcp, port 50890) on en0 for page 1.
@@ -181,7 +223,7 @@ https://sideinstall.github.io/#/devices?pair&relay=192.0.2.10:50891&rtc=…
   no datagram ever comes from the relay. Multicast TTL and loopback are
   checked (one byte) and ignored. Joining a group is refused with `0x48`
   (`0x41` if it isn't a multicast address): the relay receives nothing.
-- **Unicast mDNS is sent as it is**, in both profiles: a datagram to port
+- **Unicast mDNS is sent as it is**, whatever `--out` says: a datagram to port
   5353 of a local address (private and carrier-grade NAT IPv4, IPv4
   link-local, ULA and link-local IPv6, which may carry a zone; never
   loopback). Each destination gets a Network.framework UDP flow of the
@@ -214,22 +256,22 @@ https://sideinstall.github.io/#/devices?pair&relay=192.0.2.10:50891&rtc=…
   every interface Bonjour uses (`kDNSServiceInterfaceIndexAny`), not each
   `lan` interface on its own. Unicast datagrams go where the system routes
   them.
-- **Full relay rules**: the LAN rule covers every private and carrier-grade
+- **`.sign`'s rules**: the LAN rule covers every private and carrier-grade
   NAT IPv4 and ULA and link-local IPv6 address, not only the host's own
   subnets as WISPProxy `--dev` does; a link-local destination may carry a
   zone (`fe80::1%en0`), which WISPProxy refuses. UDP streams (type 2) are
-  refused with `0x48` in both profiles. Host names are resolved with
+  refused with `0x48` whatever `--out` says. Host names are resolved with
   `getaddrinfo` and dialed by address, public ones only
   (`config.IsPublicAddress`'s rule), in order within the 2 s connect
   timeout.
 - **PEERS**: a pairing relay answers `{"source":"none","peers":[]}` (it
-  connects nowhere, so no host is one the page could use). A full relay
+  connects nowhere, so no host is one the page could use). With `.sign`, the relay
   browses with `DNSServiceBrowse`, `DNSServiceResolve` and
   `DNSServiceGetAddrInfo` (source `mdns`, about 1.5 s, reused for 10 s), and
   lists private and carrier-grade NAT IPv4 addresses that aren't its own.
-- **STATUS**: `name` `wisp-relay-swift`, `version` `1.0.0`, `profile`,
-  `rtc.port`, `connections`, `streams`, `limits`, `uptime_secs`; a full
-  relay adds `"mode":"direct"`, `"lan":true`, `"exit":{"kind":"local"}`.
+- **STATUS**: `name` `wisp-relay-swift`, `version` `1.0.0`, `outbound`,
+  `inbound`, `rtc.port`, `connections`, `streams`, `limits`,
+  `uptime_secs`; with `.sign` or `.full` it adds `"mode":"direct"`, `"lan":true`, `"exit":{"kind":"local"}`.
   Each answer also carries the asking page's `session`:
   `{"relay_ip":"192.0.2.10","peer_ip":"192.0.2.23"}`, plain addresses (no
   port, no zone). `relay_ip` is the local address the page's WebRTC checks
@@ -261,13 +303,13 @@ prints the lines to paste.
 
 The second builds the relay with `swiftc -O` (`SWIFT_RELAY_BIN=<path>`
 reuses a build, or a script that runs `swift wisp-relay.swift "$@"`), runs
-it as a process in both profiles, and drives it as the page does: pion
+it as a process whatever `--out` says, and drives it as the page does: pion
 answers the offer the web app builds from the link, on the Mac's LAN
 address, and speaks Wisp v2 with both extensions over the data channel. It
 checks STATUS, PEERS (with a made-up iPhone registered on this Mac only),
 the page's answer (below),
 INTERFACES' `arrived`, listeners and the connections they accept (data both
-ways, the page's last data before its CLOSE), refusals in both profiles,
+ways, the page's last data before its CLOSE), refusals whatever `--out` says,
 CONNECT to an echo server on the LAN address with more than a buffer's
 worth of data, the stream-open confirmation and `0x44` for a closed port,
 the kept link across restarts, and the handshake's failures. It sends real

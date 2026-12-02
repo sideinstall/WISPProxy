@@ -77,7 +77,7 @@ func (s *Server) dial(ctx context.Context, c wisp.Connect, remote string) (net.C
 	}
 	var public []netip.Addr
 	for _, a := range addrs {
-		if config.IsPublicAddress(a) {
+		if config.IsPublicAddress(a) || s.cfg.AllowAll {
 			public = append(public, a.Unmap())
 		}
 	}

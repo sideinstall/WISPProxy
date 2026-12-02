@@ -60,7 +60,7 @@ type pin struct {
 // Knock takes a page's answer (ParseAnswer): it requires the answer's
 // fingerprint of the page's DTLS certificate for pinTime, resolves the
 // answer's mDNS names with resolve (nil resolves none), leaves out
-// addresses --rtc-from doesn't allow, and sends each address left a STUN
+// addresses --in doesn't allow, and sends each address left a STUN
 // Binding request from each socket of its family (and scope: loopback,
 // link-local, or neither), knocks times, knockEvery apart. Each carries
 // USERNAME <page ufrag>:<proxy ufrag>, PRIORITY, ICE-CONTROLLED with a
@@ -176,7 +176,7 @@ send:
 }
 
 // resolveCandidates turns the answer's candidates into addresses: mDNS
-// names through resolve, and only addresses --rtc-from allows.
+// names through resolve, and only addresses --in allows.
 func (s *Server) resolveCandidates(ctx context.Context, a *Answer, resolve Resolver) []netip.AddrPort {
 	var names []string
 	for _, c := range a.Candidates {
@@ -199,7 +199,7 @@ func (s *Server) resolveCandidates(ctx context.Context, a *Answer, resolve Resol
 	add := func(addr netip.Addr, port uint16) {
 		addr = addr.Unmap()
 		if !s.allowed(addr) {
-			s.logf("WebRTC: %s: not an address --rtc-from allows; not knocking on it", addr)
+			s.logf("WebRTC: %s: not an address --in allows; not knocking on it", addr)
 			return
 		}
 		if ap := netip.AddrPortFrom(addr, port); !slices.Contains(out, ap) {

@@ -1,27 +1,33 @@
 // Sideinstall Web: a Wisp relay for an iPad, in one Swift file.
 //
-// Run it in Swift Playgrounds on an iPad that is on the iPhone's Wi-Fi:
-// paste this whole file into a new playground and run it (allow Local
-// Network access when asked). It shows a QR code: scan it with the iPhone's
-// camera, and the page opens and connects to this relay straight over the
-// LAN (WebRTC), with no certificate. Keep Swift Playgrounds in the
-// foreground while the page uses it.
+// Run it in Swift Playgrounds on an iPad: paste this whole file into a new
+// playground and run it (allow Local Network access when asked). Keep
+// Swift Playgrounds in the foreground while the page uses it.
 //
-// On a Mac, run WISPProxy instead (`wispproxy --pairing`, or a full relay).
+// On a Mac, run WISPProxy instead (`wispproxy`, with the same settings).
 // `swift wisp-relay.swift` works there too, for development and testing.
 //
-// Two profiles: the setting just below (on a Mac, --pairing or --full).
+// Three settings, just below (on a Mac, --out, --in and --ice):
 //
-// - Pairing only: lets a page pair an iPhone, nothing more (like WISPProxy
-//   --pairing). The page listens for the iPhone here (TCP port 50890, or
-//   one the system picks; connections from local addresses only) and
+// - What it does for the page (chosenOutbound). `.pair`: the page listens
+//   for the iPhone here (TCP port 50890, or one the system picks) and
 //   announces itself, by unicast to the iPhone's port 5353 or through
 //   Bonjour, so Settings › Privacy & Security › Developer Mode lists
-//   "Pair with …". It connects nowhere for the page.
-// - Full relay: also the page's Wisp relay (Settings › Connection), on this
-//   LAN only (no Tailscale): TCP to the LAN's private addresses on ports
-//   49152-65535 except 62078 (the iPhone's pairing and tunnel listeners),
-//   and to the Apple and anisette hosts of WISPProxy's sideinstall template.
+//   "Pair with …"; it connects nowhere for the page. `.sign` (the
+//   default): pairing, and the page's Wisp relay (Settings › Connection),
+//   with no Tailscale: TCP to private addresses on ports 49152-65535 except
+//   62078 (the device's pairing and tunnel listeners; 10.7.0.1, which
+//   LocalDevVPN loops back to this iPad, among them) and to the Apple and
+//   anisette hosts of WISPProxy's sideinstall template. `.full`: anything,
+//   for debugging.
+// - Whom it serves (chosenInbound). `.lan` (the default): an iPhone next to
+//   this iPad scans the QR code it shows, and the page connects straight
+//   over the LAN (WebRTC), with no certificate. `.thisDevice`: only Safari
+//   on this iPad, which opens the link (it lists 10.7.0.1 first) and
+//   installs onto this iPad through LocalDevVPN, with the playground and
+//   Safari side by side.
+// - The link's password (chosenICE): new on every run, or kept so the link
+//   keeps working; kept by default for `.thisDevice` only.
 //
 // The page reaches it over WebRTC only (UDP 50891). This side is ICE-lite:
 // its offer is in the QR code (ICE ufrag and password, and the SHA-256 of
@@ -56,22 +62,45 @@ import UIKit
 
 // MARK: - Settings: change these, then run
 
-/// `.pairing`: only lets a page pair an iPhone. `.full`: also the page's
-/// Wisp relay in Settings › Connection, on this LAN only.
-let chosenProfile = Profile.pairing
+/// What the relay does for the page. `.pair`: lets it pair an iPhone, and
+/// connects nowhere for it. `.sign`: pairing, and installing: the device's
+/// ports (49152-65535 but 62078) on private, carrier-grade NAT, ULA and
+/// link-local addresses (10.7.0.1, LocalDevVPN's loop to this device,
+/// among them), and Apple's sign-in, developer and anisette hosts. `.full`:
+/// anything, anywhere, for debugging. For rules of your own, edit
+/// dialPlan() below.
+let chosenOutbound = Outbound.sign
+/// Whom it serves: whose WebRTC checks are answered, and who may connect to
+/// the page's listeners. `.thisDevice`: only this device (a page in Safari
+/// on this iPad, with LocalDevVPN connected): loopback, its own addresses
+/// and 10.7.0.1. `.lan`: any local address, such as an iPhone next to this
+/// iPad. `.cidrs(["192.168.1.0/24"])`: the addresses listed.
+let chosenInbound = Inbound.lan
+/// The link's password (ICE credentials and certificate). `.random`: new
+/// on every run. `.fixed`: kept from run to run (in this app's settings,
+/// UserDefaults), so the link keeps working. nil: `.fixed` for
+/// `.thisDevice` (no one else can use its link), `.random` otherwise.
+let chosenICE: ICEMode? = nil
 /// The UDP port the page reaches this relay on.
 let chosenPort: UInt16 = 50891
-/// Keep the QR code's link (ICE credentials and certificate) from one run to
-/// the next, in this app's settings (UserDefaults). nil: kept for `.full`
-/// (the page's main connection keeps working after a restart), new on
-/// every run for `.pairing`.
-let chosenKeepLink: Bool? = nil
 
 // MARK: - Basics
 
-enum Profile: String { case pairing, full }
+enum Outbound: String { case pair, sign, full }
+enum Inbound: Equatable {
+    case thisDevice, lan, cidrs([String])
+    /// As STATUS says it: self, lan or custom.
+    var label: String {
+        switch self {
+        case .thisDevice: return "self"
+        case .lan: return "lan"
+        case .cidrs: return "custom"
+        }
+    }
+}
+enum ICEMode: String { case random, fixed }
 
-let relayVersion = "1.0.0"
+let relayVersion = "1.1.0"
 let queue = DispatchQueue(label: "sideinstall.wisp-relay")
 
 /// The page the link opens: --site URL, else $SIW_SITE, else the site this
@@ -92,25 +121,33 @@ let maxPages = 32
 let readChunk = 32 * 1024 // largest DATA payload sent to the page
 
 struct Options {
-    var profile = chosenProfile
+    var outbound = chosenOutbound
+    var inbound = chosenInbound
+    var ice = chosenICE
     var port = chosenPort
     var site = publishedSite()
-    var keepLink = chosenKeepLink
     var stateFile: String?
     var rotate = false
     var verbose = false
+
+    /// --ice, or its default: fixed for this device alone (or a state file).
+    var fixedICE: Bool { (ice ?? (inbound == .thisDevice || stateFile != nil ? .fixed : .random)) == .fixed }
 }
 
 let usage = """
-Usage: swift wisp-relay.swift [--pairing | --full] [options]
+Usage: swift wisp-relay.swift [--out pair|sign|full] [--in self|lan|CIDRs] [--ice random|fixed] [options]
 
 A Wisp relay for Sideinstall Web that a page reaches over WebRTC on this
 LAN. It is made for an iPad (Swift Playgrounds); on a Mac, run WISPProxy
-(wispproxy --pairing, or a full relay): this works there for development
-and testing.
+(wispproxy, with the same --out, --in and --ice): this works there for
+development and testing.
 
-  --pairing         only lets a page pair an iPhone (default)
-  --full            also the page's Wisp relay (Settings › Connection), this LAN only
+  --out WHAT        what it does for the page: pair (connecting nowhere), sign (pairing and
+                    installing; default) or full (anything anywhere, for debugging)
+  --in WHO          whom it serves: self (this device: the link lists 10.7.0.1, LocalDevVPN's,
+                    first), lan (any local address; default) or comma-separated CIDRs
+  --ice MODE        the link's password: random (new on every run) or fixed (kept);
+                    default fixed with --in self, random otherwise
   --port N          UDP port the page connects to (default \(chosenPort))
   --site URL        the page the link opens (default $SIW_SITE, else the site this copy came from)
   --rtc-state FILE  keep the link's credentials in FILE (for testing)
@@ -141,8 +178,22 @@ func parseOptions() -> Options {
     while !args.isEmpty {
         let arg = args.removeFirst()
         switch arg {
-        case "--pairing": o.profile = .pairing
-        case "--full": o.profile = .full
+        case "--out":
+            guard let out = Outbound(rawValue: value(arg)) else { bad("--out takes pair, sign or full") }
+            o.outbound = out
+        case "--in":
+            let v = value(arg)
+            switch v {
+            case "self": o.inbound = .thisDevice
+            case "lan": o.inbound = .lan
+            default:
+                let list = v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                guard !list.isEmpty, list.allSatisfy({ Cidr.parse($0) != nil }) else { bad("--in takes self, lan or CIDRs like 192.168.1.0/24") }
+                o.inbound = .cidrs(list)
+            }
+        case "--ice":
+            guard let m = ICEMode(rawValue: value(arg)) else { bad("--ice takes random or fixed") }
+            o.ice = m
         case "--port":
             guard let p = UInt16(value(arg)), p > 0 else { bad("--port takes a port number") }
             o.port = p
@@ -150,10 +201,7 @@ func parseOptions() -> Options {
             let s = value(arg)
             guard s.hasPrefix("https://") || s.hasPrefix("http://") else { bad("--site takes an http or https URL") }
             o.site = s
-        case "--rtc-state":
-            o.stateFile = value(arg)
-            o.keepLink = true
-        case "--rtc-fresh": o.keepLink = false
+        case "--rtc-state": o.stateFile = value(arg)
         case "--rtc-rotate": o.rotate = true
         case "-v", "--verbose": o.verbose = true
         case "-h", "--help":
@@ -355,6 +403,33 @@ struct IP: Hashable, CustomStringConvertible {
     }
 
     static let mdnsGroup = IP(bytes: [224, 0, 0, 251])
+    /// LocalDevVPN loops it back to this device through its tunnel.
+    static let localDevVPN = IP(bytes: [10, 7, 0, 1])
+}
+
+/// An address block, for --in's CIDRs.
+struct Cidr {
+    let ip: IP
+    let bits: Int
+    static func parse(_ text: String) -> Cidr? {
+        let parts = text.split(separator: "/", maxSplits: 1).map(String.init)
+        guard let ip = IP.parse(parts[0]) else { return nil }
+        let max = ip.isV4 ? 32 : 128
+        guard let bits = parts.count == 2 ? Int(parts[1]) : max, bits >= 0, bits <= max else { return nil }
+        return Cidr(ip: ip.unzoned, bits: bits)
+    }
+    func contains(_ other: IP) -> Bool {
+        guard other.isV4 == ip.isV4 else { return false }
+        let a = ip.bytes, b = other.unzoned.bytes
+        var left = bits
+        for k in 0..<a.count where left > 0 {
+            let take = min(8, left)
+            let mask = UInt8(truncatingIfNeeded: 0xff << (8 - take))
+            if a[k] & mask != b[k] & mask { return false }
+            left -= take
+        }
+        return true
+    }
 }
 
 func ipFromSockaddr(_ sa: UnsafePointer<sockaddr>) -> IP? {
@@ -465,9 +540,9 @@ func listInterfaces() -> [Iface] {
 }
 
 /// Where the link points: the LAN interfaces' IPv4 addresses.
-func linkAddresses() -> [String] {
+func linkAddresses(_ ifaces: [Iface] = listInterfaces()) -> [String] {
     var out: [String] = []
-    for i in listInterfaces() where i.lan {
+    for i in ifaces where i.lan {
         for a in i.ipv4 where !out.contains(a.description) { out.append(a.description) }
     }
     return out
@@ -535,11 +610,63 @@ func internetAllowed(_ host: String, _ port: UInt16) -> Bool {
     }
 }
 
+/// This device's own addresses and the networks they are on, re-read at
+/// most every few seconds.
+nonisolated(unsafe) var ownAddresses: (at: Date, ips: Set<IP>, nets: [Cidr]) = (.distantPast, [], [])
+
+func noteOwnAddresses() {
+    guard Date().timeIntervalSince(ownAddresses.at) > 5 else { return }
+    let addrs = listInterfaces().flatMap { $0.addrs }
+    // Networks no wider than /8 (IPv4) or /32 (IPv6), loopback aside.
+    let nets = addrs.filter { !$0.ip.isLoopback && $0.prefix >= ($0.ip.isV4 ? 8 : 32) }
+        .map { Cidr(ip: $0.ip.unzoned, bits: $0.prefix) }
+    ownAddresses = (Date(), Set(addrs.map { $0.ip.unzoned }), nets)
+}
+
+/// Whether ip is on one of this device's own networks: local too, so a LAN
+/// that hands out public addresses (a campus Wi-Fi, say) works like a
+/// private one.
+func onOwnNetwork(_ ip: IP) -> Bool {
+    noteOwnAddresses()
+    return ownAddresses.nets.contains { $0.contains(ip) }
+}
+
+/// Whether ip is this device itself: loopback, one of its addresses, or
+/// 10.7.0.1, which LocalDevVPN loops this device's own traffic back from.
+/// A LAN host may forge a check from 10.7.0.1 (it needs the link's password
+/// too), but can't finish ICE and DTLS: while LocalDevVPN is connected, the
+/// answers to 10.7.0.1 go into its tunnel, back to this device.
+func isThisDevice(_ ip: IP) -> Bool {
+    let ip = ip.unzoned
+    if ip.isLoopback || ip == IP.localDevVPN { return true }
+    noteOwnAddresses()
+    return ownAddresses.ips.contains(ip)
+}
+
+/// Whether this relay serves ip (--in): its WebRTC checks, and connections
+/// to the page's listeners.
+func serves(_ ip: IP) -> Bool {
+    switch options.inbound {
+    case .lan: return ip.isLocal || onOwnNetwork(ip)
+    case .thisDevice: return isThisDevice(ip)
+    case .cidrs(let list): return list.contains { Cidr.parse($0)?.contains(ip) ?? false }
+    }
+}
+
+/// Whom the relay serves, for people.
+func servesText() -> String {
+    switch options.inbound {
+    case .lan: return "local addresses (this LAN and this device's own networks)"
+    case .thisDevice: return "this device only"
+    case .cidrs(let list): return list.joined(separator: ", ")
+    }
+}
+
 /// The full relay's LAN rule (WISPProxy --dev's): private and carrier-grade
 /// NAT IPv4, ULA and link-local IPv6, ports 49152-65535 but not 62078
 /// (lockdownd, which this project never uses).
 func lanAllowed(_ ip: IP, _ port: UInt16) -> Bool {
-    let address = ip.isV4 ? ip.isPrivate || ip.isCGNAT : ip.isPrivate || ip.isLinkLocal
+    let address = (ip.isV4 ? ip.isPrivate || ip.isCGNAT : ip.isPrivate || ip.isLinkLocal) || (!ip.isLoopback && onOwnNetwork(ip))
     return address && port >= 49152 && port != 62078 && (ip.zone.isEmpty || ip.isLinkLocal)
 }
 
@@ -547,7 +674,7 @@ func lanAllowed(_ ip: IP, _ port: UInt16) -> Bool {
 /// loopback aside (mDNS to the iPhone, which takes a response from its
 /// subnet within 2 s of its QU query).
 func unicastAllowed(_ ip: IP, _ port: UInt16) -> Bool {
-    port == 5353 && ip.isLocal && !ip.isLoopback && (ip.zone.isEmpty || ip.isLinkLocal)
+    port == 5353 && (ip.isLocal || onOwnNetwork(ip)) && !ip.isLoopback && (ip.zone.isEmpty || ip.isLinkLocal)
 }
 
 /// Pairing's listener rule (both profiles): any address, ports 0 and 50890.
@@ -559,8 +686,15 @@ enum DialPlan {
 
 func dialPlan(_ host: String, _ port: UInt16) -> DialPlan {
     guard port != 0, !host.isEmpty else { return .invalid("no host or port") }
-    if options.profile == .pairing {
-        return .blocked("a pairing relay connects nowhere for the page (the full relay does)")
+    switch options.outbound {
+    case .pair:
+        return .blocked("a pairing relay connects nowhere for the page (--out sign does)")
+    case .full:
+        if let ip = IP.parse(host) { return .ip(ip) }
+        guard let name = normalizeHost(host) else { return .invalid("not a host name") }
+        return .name(name)
+    case .sign:
+        break
     }
     if let ip = IP.parse(host) {
         return lanAllowed(ip, port) ? .ip(ip) : .blocked("only this LAN's private addresses, ports 49152-65535 but 62078, are allowed")
@@ -722,8 +856,7 @@ let stateDefaultsKey = "wisp-relay-swift.rtc-state"
 /// The link's state: kept in UserDefaults (or --rtc-state's file) when
 /// asked, otherwise new.
 func linkState() -> LinkState {
-    let keep = options.keepLink ?? (options.profile == .full)
-    guard keep else { return .fresh() }
+    guard options.fixedICE else { return .fresh() }
     if !options.rotate {
         if let file = options.stateFile {
             if let data = FileManager.default.contents(atPath: file) {
@@ -1612,10 +1745,10 @@ final class RtcServer: @unchecked Sendable {
                 }
                 return
             }
-            guard let from = endpointIP(conn.endpoint)?.ip, from.isLocal else {
+            guard let from = endpointIP(conn.endpoint)?.ip, serves(from) else {
                 let who = endpointIP(conn.endpoint)?.ip.description ?? "\(conn.endpoint)"
                 if ignoredSources.insert(who).inserted {
-                    log("Ignored WebRTC checks from \(who): only local addresses (this LAN) may connect.")
+                    log("Ignored WebRTC checks from \(who): this relay serves \(servesText()) (--in).")
                 }
                 return
             }
@@ -1902,8 +2035,8 @@ func takeAnswer(_ raw: String, from source: String) {
         }
         for ip in ips {
             let resolved = ip.description == c.host ? shown : "\(shown) (\(ip))"
-            if !ip.isLocal {
-                log("  \(resolved): not a local address, left out.")
+            if !serves(ip) {
+                log("  \(resolved): not an address this relay serves, left out.")
             } else if !targets.contains(where: { $0.ip == ip && $0.port == c.port }) {
                 log("  \(resolved)")
                 targets.append((ip, c.port))
@@ -2205,8 +2338,8 @@ final class WispSession: @unchecked Sendable {
     func accepted(_ conn: NWConnection, by listener: ListenerStream) {
         guard let (ip, port) = endpointIP(conn.endpoint) else { return conn.cancel() }
         let from = "\(ip.hostText):\(port)"
-        guard ip.isLocal else {
-            log("Refused a connection from \(from) to \(listener.target) of \(name): only local addresses may connect in.")
+        guard serves(ip) else {
+            log("Refused a connection from \(from) to \(listener.target) of \(name): this relay serves \(servesText()) (--in).")
             return conn.cancel()
         }
         guard !ended, !listener.ended, !listener.clientClosed else { return conn.cancel() }
@@ -2904,7 +3037,7 @@ final class PeerBrowser: @unchecked Sendable {
     var error: String?
 
     func request(_ answer: @escaping (Bytes) -> Void) {
-        if options.profile == .pairing { // it connects nowhere: no host to pick
+        if options.outbound == .pair { // it connects nowhere: no host to pick
             return answer(Bytes(#"{"source":"none","peers":[]}"#.utf8))
         }
         if let c = cached, Date().timeIntervalSince(c.at) < 10, waiting.isEmpty { return answer(c.json) }
@@ -3059,7 +3192,8 @@ struct StatusJSON: Encodable {
     }
     let name: String
     let version: String
-    let profile: String
+    let outbound: String
+    let inbound: String
     let mode: String?
     let lan: Bool?
     let exit: Exit?
@@ -3099,11 +3233,11 @@ let startTime = Date()
 /// relay's address it reached and its own, when known.
 func statusJSON(for peer: RtcPeer?) -> Bytes {
     let sessions = rtc?.peers.values.compactMap { $0.session } ?? []
-    let full = options.profile == .full
+    let full = options.outbound != .pair
     let known = { (ip: IP?) in ip.flatMap { $0.isUnspecified ? nil : $0.plain } }
     let relayIP = known(peer?.localIP), peerIP = known(peer?.remoteIP)
     return encodeJSON(StatusJSON(
-        name: "wisp-relay-swift", version: relayVersion, profile: options.profile.rawValue,
+        name: "wisp-relay-swift", version: relayVersion, outbound: options.outbound.rawValue, inbound: options.inbound.label,
         mode: full ? "direct" : nil, lan: full ? true : nil, exit: full ? .init(kind: "local") : nil,
         rtc: .init(port: Int(options.port)), connections: sessions.count,
         streams: sessions.reduce(0) { $0 + $1.streams.count },
@@ -3200,6 +3334,14 @@ struct ScreenView: View {
                 }
                 ForEach(model.steps, id: \.self) { Text($0).font(.callout) }
                 Text(model.link).font(.caption2).textSelection(.enabled)
+                #if canImport(UIKit)
+                if !model.link.isEmpty {
+                    HStack {
+                        Button("Copy link") { UIPasteboard.general.string = model.link }
+                        Button("Open") { if let url = URL(string: model.link) { UIApplication.shared.open(url) } }
+                    }
+                }
+                #endif
                 Divider()
                 ForEach(Array(model.lines.enumerated()), id: \.offset) { line in
                     Text(line.element).font(.system(.caption, design: .monospaced))
@@ -3340,14 +3482,29 @@ nonisolated(unsafe) var signalSources: [DispatchSourceSignal] = []
 nonisolated(unsafe) var refreshTimer: DispatchSourceTimer?
 
 func profileTitle() -> String {
-    options.profile == .pairing
-        ? "Sideinstall Web relay for iPad (Swift \(relayVersion)): pairing only"
-        : "Sideinstall Web relay for iPad (Swift \(relayVersion)): full relay, this LAN only (no Tailscale)"
+    let what: String
+    switch options.outbound {
+    case .pair: what = "pairing only"
+    case .sign: what = "pairing and installing"
+    case .full: what = "anything (for debugging)"
+    }
+    let whom = options.inbound == .thisDevice ? "for this iPad" : options.inbound == .lan ? "for this LAN" : "for \(servesText())"
+    return "Sideinstall Web relay (Swift \(relayVersion)): \(what), \(whom)"
 }
 
 func steps() -> [String] {
-    var out = ["1. On the iPhone, on this same Wi-Fi, scan the QR code with the Camera app and open the link: the page connects to this relay."]
-    if options.profile == .pairing {
+    var out: [String]
+    if options.inbound == .thisDevice {
+        out = ["1. Open the link in Safari on this iPad (Copy, or Open): the page takes this relay as its connection. The link keeps working: at 10.7.0.1 while LocalDevVPN is connected, else at this iPad's Wi-Fi address.",
+               "2. Connect LocalDevVPN, and keep Swift Playgrounds and Safari side by side (Split View): a playground in the background is suspended.",
+               "3. Pair in the page (Devices › Add › Wireless Pair › Direct), then install. The page reaches this iPad at 10.7.0.1."]
+        #if !canImport(PlaygroundSupport)
+        out.append("Keep this running while the page uses it (Ctrl+C stops it).")
+        #endif
+        return out
+    }
+    out = ["1. On the iPhone, on this same Wi-Fi, scan the QR code with the Camera app and open the link: the page connects to this relay."]
+    if options.outbound == .pair {
         out.append("2. Pair in the page. When it says so, on the iPhone: Settings › Privacy & Security › Developer Mode › Pair with … (the page's name), and type the code the page shows.")
     } else {
         out.append("2. The page opens Settings › Connection with this relay filled in: save it. It works on this LAN only (no Tailscale): pairing, the iPhone on this network, and Apple's and the anisette servers through this device.")
@@ -3365,26 +3522,30 @@ func steps() -> [String] {
 /// Prints the link and its QR code, again whenever the LAN addresses change.
 func showLink() {
     guard let rtc else { return }
-    let addrs = linkAddresses()
+    let addrs = (options.inbound == .thisDevice ? [IP.localDevVPN.description] : []) + linkAddresses()
     guard addrs != shownAddresses else { return }
     shownAddresses = addrs
-    guard !addrs.isEmpty else {
+    guard !addrs.isEmpty, addrs != [IP.localDevVPN.description] || options.inbound == .thisDevice else {
         say("No Wi-Fi or Ethernet address on a private network yet: join the iPhone's Wi-Fi. The link appears once there is one.")
         return
     }
     let base = String(options.site.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
-    let route = options.profile == .pairing ? "#/devices?pair&relay=" : "#/settings?relay="
+    let route = options.outbound == .pair ? "#/devices?pair&relay=" : "#/settings?relay="
     let link = base + route + addrs.map { "\($0):\(options.port)" }.joined(separator: ",") + "&rtc=" + rtc.state.param
-    let modules = qrModules(link)
+    // On this device alone there is nothing to scan the QR code with.
+    let modules = options.inbound == .thisDevice ? nil : qrModules(link)
     say("")
     say(profileTitle())
     #if !canImport(PlaygroundSupport) && os(macOS)
-    say("(On a Mac this is for development and testing: run WISPProxy there, wispproxy --pairing or a full relay.)")
+    say("(On a Mac this is for development and testing: run WISPProxy there, with the same --out, --in and --ice.)")
     #endif
     if let modules { print(qrText(modules, color: isatty(1) != 0), terminator: "") }
     say(link)
     for s in steps() { say(s) }
-    say("The link holds this relay's password: share it only with your own devices.")
+    if options.outbound == .full { say("--out full: the page may connect anywhere through this relay. That is for debugging; don't leave it running.") }
+    say(options.fixedICE
+        ? "The link holds this relay's password and keeps working from run to run: share it only with your own devices."
+        : "The link holds this relay's password, for this run only: share it only with your own devices.")
     say("")
     #if canImport(PlaygroundSupport)
     let title = profileTitle(), list = steps()

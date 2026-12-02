@@ -12,10 +12,10 @@ import (
 	"github.com/sideinstall/WISPProxy/rtc"
 )
 
-// --pairing's config is the pairing template alone: listeners and mDNS on
+// --out pair's config is the pairing template alone: listeners and mDNS on
 // the LAN, nothing to connect to, no page origins.
 func TestPairingConfig(t *testing.T) {
-	cfg, err := loadConfig(&flags{pairing: true})
+	cfg, err := loadConfig(&flags{outbound: "pair"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -38,7 +38,7 @@ func TestPairingText(t *testing.T) {
 	}
 	link := rtc.Link(rtc.DefaultSite, rtc.PagePair, []netip.AddrPort{netip.MustParseAddrPort("192.0.2.10:50891")}, st)
 	var b bytes.Buffer
-	printPairingLink(&b, link, false, true, true)
+	printLinkSteps(&b, link, true, false, true, true)
 	text := b.String()
 	for _, want := range []string{
 		"Scan this QR code with the iPhone's camera",
@@ -57,14 +57,32 @@ func TestPairingText(t *testing.T) {
 		t.Error("colors on a buffer")
 	}
 	b.Reset()
-	printPairingLink(&b, link, true, true, true)
+	printLinkSteps(&b, link, true, true, true, true)
 	if !strings.Contains(b.String(), "addresses changed") || strings.Contains(b.String(), "Type the code") {
 		t.Errorf("again:\n%s", b.String())
 	}
 	// Standard input not a terminal or a pipe: nothing to paste into.
 	b.Reset()
-	printPairingLink(&b, link, false, true, false)
+	printLinkSteps(&b, link, true, false, true, false)
 	if strings.Contains(b.String(), "siw-answer") {
 		t.Errorf("no answers, but:\n%s", b.String())
+	}
+}
+
+// --out sign's steps: the page takes this computer as its connection, then
+// pairs through it and installs.
+func TestSignText(t *testing.T) {
+	st, err := rtc.NewState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := rtc.Link(rtc.DefaultSite, rtc.PageSettings, []netip.AddrPort{netip.MustParseAddrPort("192.0.2.10:50891")}, st)
+	var b bytes.Buffer
+	printLinkSteps(&b, link, false, false, false, false)
+	text := b.String()
+	for _, want := range []string{"install apps", "as its", "Wireless Pair › Direct", "keeps working across restarts"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in:\n%s", want, text)
+		}
 	}
 }

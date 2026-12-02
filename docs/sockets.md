@@ -163,7 +163,7 @@ Answers come in the order of the requests.
 - **STATUS**: what the proxy is and how it is set up, never a secret:
 
   ```json
-  {"name":"wispproxy","version":"0.2.0","profile":"full","mode":"tailnet",
+  {"name":"wispproxy","version":"0.3.0","outbound":"custom","inbound":"lan","mode":"tailnet",
    "lan":true,"exit":{"kind":"tailscale","node":"exit1","online":true},
    "tailnet":{"name":"wisp.example.ts.net","ips":["100.64.0.1"]},
    "rtc":{"port":8791},"connections":1,"streams":3,
@@ -171,9 +171,12 @@ Answers come in the order of the requests.
    "uptime_secs":42}
   ```
 
-  `profile` is `pairing` for a proxy that only lets a page pair (it
-  connects nowhere for it: see "Pairing mode"), `full` otherwise. Fields a
-  proxy doesn't have are left out.
+  `outbound` is what the proxy does for the page: `pair` (it lets a page
+  pair and connects nowhere for it), `sign` (pairing and installing),
+  `full` (anything, for debugging) or `custom` (a config file's rules).
+  `inbound` is whom it serves: `self` (the host itself), `lan` (local
+  addresses) or `custom`. See "Sideinstall Web relay". Fields a proxy
+  doesn't have are left out.
 
   `session` is about the session that asked, not the proxy:
 
@@ -285,7 +288,7 @@ ICE-lite and never sees the page's SDP, as the pairing helper does
 - STUN binding requests are answered when their USERNAME starts with the
   proxy's ufrag and a colon (and the page's ufrag follows), their
   MESSAGE-INTEGRITY checks out with the proxy's password and their
-  FINGERPRINT, if any, too; the source address must be one the `--rtc-from`
+  FINGERPRINT, if any, too; the source address must be one the `--in`
   CIDRs allow (default the "local" set above). The answer carries
   XOR-MAPPED-ADDRESS, MESSAGE-INTEGRITY and FINGERPRINT. Other requests get
   no answer and are logged. DTLS is taken only from addresses whose checks
@@ -344,7 +347,7 @@ is unaffected. Then:
 1. It resolves mDNS names with a one-shot mDNS query on its `lan`
    interfaces (A and AAAA, legacy unicast with the unicast-response bit;
    about 2 s, or a moment after every name has an address), and leaves out
-   candidates it can't resolve or that `--rtc-from` doesn't allow.
+   candidates it can't resolve or that `--in` doesn't let in.
 2. From each of its WebRTC sockets whose address family matches (and
    scope: both loopback, both link-local, or neither), it sends each
    candidate a STUN Binding request: USERNAME `<page ufrag>:<proxy
@@ -362,30 +365,78 @@ It logs what it does (the candidates, resolved or not, never the password).
 The page keeps waiting about 75 s once it has shown the answer; a new
 attempt makes a new answer.
 
-## Pairing mode
+## Sideinstall Web relay
 
-A proxy that only lets a page pair an iPhone on its LAN, in place of the
-old pairing helper: `--pairing`. It is a preset:
+A proxy that serves only the WebRTC entry (none of `--listen`,
+`--tls-cert`, `--acme`, `--tailnet` or `--dev`), on UDP 50891 unless
+`--rtc` says otherwise, in place of the old pairing helper. It is what a
+build runs when started with no arguments at all (double-clicked on
+Windows; on an error it then waits for Enter before the window closes, when
+its input is a terminal). Three settings:
 
-- only the WebRTC entry, on UDP 50891 unless `--rtc` says otherwise; no
-  WebSocket listener, no tailnet;
-- only the built-in `pairing` template: TCP listeners on `0.0.0.0/0` and
-  `::/0`, ports `0` and `50890`, from local addresses; IPv4 UDP sockets on
-  port `0` that may send to `224.0.0.251:5353`, and to port 5353 of local
-  addresses (`cidr = "local"`: an announcement sent straight to the
-  iPhone's own Wi-Fi address, which iOS takes from an address on its
-  subnet within a moment of its own query, for a proxy that can't send
-  multicast, such as one in iSH on the iPhone itself); no `allow.tailnet`
-  or `allow.internet`: it connects nowhere for the page;
-- STATUS `profile` is `pairing`;
-- the link opens the pairing page, not the settings:
-  `<site>#/devices?pair&relay=<ip>:<port>,…&rtc=<ufrag>.<pwd>.<fingerprint>`.
-  A page uses such a link for pairing only, beside its own connection. Any
-  proxy's link can say which with `--link pair|settings` (default
-  `settings`, `pair` with `--pairing`);
-- the WebRTC state is new on every start unless `--rtc-state` is given
-  (each run prints a new QR code, as the helper did);
-- started with no arguments at all (double-clicked on Windows), a build
-  runs `--pairing`, and on an error waits for Enter before the window
-  closes (when its input is a terminal).
+- `--out`, what it does for the page (STATUS `outbound`):
+  - `pair`: only the built-in `pairing` template: TCP listeners on
+    `0.0.0.0/0` and `::/0`, ports `0` and `50890`; IPv4 UDP sockets on port
+    `0` that may send to `224.0.0.251:5353`, and to port 5353 of local
+    addresses (`cidr = "local"`: an announcement sent straight to the
+    iPhone's own Wi-Fi address, which iOS takes from an address on its
+    subnet within a moment of its own query, for a proxy that can't send
+    multicast, such as one in iSH on the iPhone itself); no
+    `allow.tailnet` or `allow.internet`: it connects nowhere for the page.
+  - `sign` (the default): the built-in `sideinstall` template, and
+    `allow.tailnet` rules added in code rather than to the template
+    (relays elsewhere use the template) for `10.7.0.1/32` (LocalDevVPN's
+    loop to the device the proxy runs on), `10.0.0.0/8`, `172.16.0.0/12`
+    and `192.168.0.0/16` (an iPhone on the LAN), ports `49152-62077` and
+    `62079-65535` (not lockdownd), dialed directly. `--check` shows them.
+  - `full`: anything, anywhere: every address and port, every host name
+    whatever it resolves to. For debugging; it says so when it starts.
+  - `--config FILE` instead of `--out`: the file's rules (`custom`).
+- `--in`, whom it serves (STATUS `inbound`): whose WebRTC checks are
+  answered, and who may connect or send to pages' listeners and UDP sockets
+  (on top of the rules' own `from`):
+  - `self`: the host itself: loopback, its own addresses (re-read; where
+    they can't be listed, as in iSH, the default route's), and `10.7.0.1`,
+    which LocalDevVPN loops a device's own traffic back from. A LAN host
+    may forge a check from `10.7.0.1` (it needs the link's password too),
+    but can't finish ICE and DTLS: the answers go into the tunnel, back to
+    the device.
+  - `lan` (the default): local addresses (private, link-local,
+    carrier-grade NAT and tailnet, loopback), and the networks this host's
+    own interfaces are on (re-read every 30 s; none where they can't be
+    listed), so a LAN with public addresses works too. The same set is
+    `local` everywhere else: listeners' default `from`, `allow.udp`'s
+    `cidr = "local"`; and `sign` dials the device's ports on those networks.
+  - comma-separated CIDRs, mixed with the two words if needed (`custom`).
+- `--ice`, the entry's ICE username and password and its certificate:
+  - `random`: new on every start (each run prints a new link).
+  - `fixed`: made once and kept in `--rtc-state` (default: the user config
+    dir's `wispproxy/rtc.json`), so the link keeps working across restarts;
+    with no user config dir (no `$HOME`), random with a warning.
+    `--rtc-rotate` makes new ones.
+  - The default: `fixed` with `--in self` (no one else can use the link),
+    or when `--rtc-state` is given; `random` otherwise.
 
+The link: with `--in self`, `10.7.0.1:<port>` first, then the usual
+addresses (the default route's where they can't be listed), so it works on
+every network while LocalDevVPN is connected; it is logged without a QR
+code, since it is opened on the device itself. Otherwise the usual
+addresses, with steps and a QR code on standard output. It opens
+`<site>#/devices?pair&relay=…&rtc=…` (the pairing page, which uses the
+proxy for pairing only, beside the page's own connection) with
+`--out pair`, `<site>#/settings?relay=…&rtc=…` (the page takes the proxy
+as its connection) otherwise; `--link pair|settings` says which for any
+proxy.
+
+Started with no arguments, a build takes `-pair` (`--out pair`) and
+`-self` (`--in self`) in its file name as its settings: the release's
+`wispproxy-lite-windows-x86_64-pair.exe` is the same program as
+`wispproxy-lite-windows-x86_64.exe`.
+
+`install.sh` picks the build by the machine's architecture and passes its
+options on. With `--in self` it keeps the build in `~/.local/bin`, offers
+to start it whenever the shell opens (a marked block in `~/.profile`), and
+says to connect LocalDevVPN before installing apps. Its own `--keepalive
+ish` (not passed on) reads iSH's `/dev/location` in the background to keep
+the App running; each iOS App keeps running its own way, so that is
+chosen, not detected.

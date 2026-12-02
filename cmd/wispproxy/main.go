@@ -9,12 +9,15 @@
 // combine: the tailnet (--tailnet) and this host's own LAN (--lan, its mDNS
 // peers). --rtc adds an entry over WebRTC data channels for pages on the LAN
 // without a certificate they trust. --dev is a preset for local development
-// and implies --lan. --pairing is a preset that only lets a page pair an
-// iPhone on this host's LAN, in place of the old pairing helper; started
-// with no arguments at all (double-clicked), the proxy runs it.
+// and implies --lan. Serving only the WebRTC entry (also when started with
+// no arguments at all, double-clicked), it has three settings for
+// Sideinstall Web (modes.go): what it does for pages (--out pair, sign or
+// full), whom it serves (--in self, lan or CIDRs), and whether its link
+// keeps working (--ice fixed or random).
 package main
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -23,6 +26,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -72,12 +76,22 @@ type flags struct {
 	rtcAddr   string
 	rtcState  string
 	rtcRotate bool
-	rtcFrom   string
 	site      string
 	link      string
 	linkPage  rtc.Page // --link, resolved by checkFlags
 
-	pairing bool
+	out string // --out: pair, sign or full
+	in  string // --in: self, lan or CIDRs
+	ice string // --ice: random or fixed
+
+	// Resolved by checkFlags:
+	outbound string  // --out, or custom (--config, --dev)
+	inbound  rtcFrom // --in, or lan
+	fixedICE bool    // --ice fixed
+	rtcOnly  bool    // only the WebRTC entry is served
+	pairing  bool    // --out pair: the link opens the pairing page
+	onDevice bool    // --in self: the page is on this host
+
 	dev     bool
 	verbose bool
 
@@ -110,12 +124,13 @@ func newFlagSet(f *flags, handling flag.ErrorHandling) *flag.FlagSet {
 	fs.StringVar(&f.exitNode, "exit-node", "", "with --tailnet: the exit is this Tailscale exit `node` (name or Tailscale IP): destinations the tailnet doesn't own (other addresses, internet hosts) leave through it instead of from this host, and are refused while it is offline or unknown")
 	fs.BoolVar(&f.lan, "lan", false, "use this host's own LAN: list Apple devices on it (mDNS) in PEERS. It changes no dialing and serves nothing by itself: pages connect through --listen, --tls-cert, --acme, --tailnet or --rtc")
 	fs.StringVar(&f.rtcAddr, "rtc", "", "accept Wisp sessions over WebRTC data channels on this UDP `addr` (e.g. :8791, one socket on each of this host's addresses; or 192.0.2.10:8791): pages on this host's LAN reach it without a certificate they trust. Prints a link and a QR code that open the page with it; the link holds a password")
-	fs.StringVar(&f.rtcState, "rtc-state", "", "`file` keeping --rtc's ICE username, password and DTLS certificate, so links keep working across restarts (default: user config dir/wispproxy/rtc.json; with --pairing, new ones on every start)")
-	fs.BoolVar(&f.rtcRotate, "rtc-rotate", false, "make a new --rtc username, password and certificate: links printed before stop working")
-	fs.StringVar(&f.rtcFrom, "rtc-from", "", "answer --rtc only from these comma-separated `cidrs` (default: local addresses: private, link-local, carrier-grade NAT and tailnet, loopback)")
+	fs.StringVar(&f.rtcState, "rtc-state", "", "`file` keeping --rtc's ICE username, password and DTLS certificate with --ice fixed (default: user config dir/wispproxy/rtc.json)")
+	fs.BoolVar(&f.rtcRotate, "rtc-rotate", false, "with --ice fixed, make a new username, password and certificate: links printed before stop working")
 	fs.StringVar(&f.site, "site", "", "the `url` of the page --rtc's link opens (default: $SIW_SITE; on Windows the site this program was downloaded from; else "+rtc.DefaultSite+")")
-	fs.StringVar(&f.link, "link", "", "the `page` --rtc's link opens: settings (the page's connection) or pair (pairing only, beside the page's own connection); default settings, pair with --pairing")
-	fs.BoolVar(&f.pairing, "pairing", false, "pairing mode, in place of the pairing helper: only the WebRTC entry (UDP "+pairingRTC[1:]+" unless --rtc), only the built-in pairing template (a TCP listener and mDNS announcements on this host's LAN; it connects nowhere), a new link and QR code that open the pairing page on every start. The default when started with no arguments")
+	fs.StringVar(&f.link, "link", "", "the `page` --rtc's link opens: settings (the page takes the proxy as its connection) or pair (the pairing page, beside the page's own connection); default pair with --out pair, settings otherwise")
+	fs.StringVar(&f.out, "out", "", "what the proxy does for pages (its `rules`): pair (a TCP listener and mDNS to pair an iPhone; it connects nowhere), sign (pairing, the device's ports on "+onDeviceAddr+", private and tailnet addresses, and Apple's sign-in, developer and anisette hosts: to install), full (anything anywhere: for debugging). Default sign when only the WebRTC entry is served; --config instead for your own rules")
+	fs.StringVar(&f.in, "in", "", "whom the proxy serves (`who`): self (this host itself: loopback, its own addresses, and "+onDeviceAddr+", which LocalDevVPN loops a device's own traffic back from), lan (private, link-local, carrier-grade NAT and tailnet addresses, loopback), or comma-separated CIDRs. Applies to the WebRTC entry and to pages' listeners. Default lan")
+	fs.StringVar(&f.ice, "ice", "", "the WebRTC entry's username, password and certificate (`mode`): random (new on every start; the link stops working) or fixed (kept in --rtc-state; the link keeps working). Default fixed with --in self, random otherwise")
 	fs.BoolVar(&f.dev, "dev", false, "local development preset: --lan, listen on "+devListen+" (unless --listen), the sideinstall template, this host's private subnets (ports 49152-65535) and http://localhost:5173-style origins; added to --config if given")
 	fs.BoolVar(&f.verbose, "v", false, "log every stream, and tsnet's own logs")
 	fs.BoolVar(&f.check, "check", false, "check the config, print what it allows, and exit")
@@ -126,7 +141,9 @@ func newFlagSet(f *flags, handling flag.ErrorHandling) *flag.FlagSet {
 		out := fs.Output()
 		fmt.Fprintf(out, "wispproxy %s: a Wisp proxy for web pages\n\n", server.Version)
 		fmt.Fprintf(out, "usage:\n")
-		fmt.Fprintf(out, "  wispproxy                                           # pairing mode, as --pairing (also when double-clicked)\n")
+		fmt.Fprintf(out, "  wispproxy                                           # pair and install, for the LAN (also when double-clicked)\n")
+		fmt.Fprintf(out, "  wispproxy --out pair                                # pair only, connecting nowhere\n")
+		fmt.Fprintf(out, "  wispproxy --in self                                 # on the iPhone or iPad itself (iSH)\n")
 		fmt.Fprintf(out, "  wispproxy --dev                                     # local development\n")
 		fmt.Fprintf(out, "  wispproxy --config wispproxy.toml --acme wisp.example.com\n")
 		fmt.Fprintf(out, "  wispproxy --config wispproxy.toml --tailnet --hostname wisp\n")
@@ -144,10 +161,14 @@ func newFlagSet(f *flags, handling flag.ErrorHandling) *flag.FlagSet {
 		fmt.Fprintf(out, "                       carry the certificate's fingerprint and a password. Treat the link like a password.\n")
 		fmt.Fprintf(out, "                       If this host's firewall keeps the page out, the page shows a line starting with\n")
 		fmt.Fprintf(out, "                       siw-answer: paste it into the proxy's standard input (its window) and press Enter\n\n")
-		fmt.Fprintf(out, "pairing mode, in place of the pairing helper:\n")
-		fmt.Fprintf(out, "  --pairing            only the WebRTC entry on UDP %s and the pairing template: a page may pair an\n", pairingRTC[1:])
-		fmt.Fprintf(out, "                       iPhone on this host's LAN (a TCP listener, mDNS announcements) and connect nowhere.\n")
-		fmt.Fprintf(out, "                       Scan the QR code it prints with the iPhone's camera\n\n")
+		fmt.Fprintf(out, "a proxy for Sideinstall Web, serving only the WebRTC entry (UDP %s unless --rtc), has three settings:\n", pairingRTC[1:])
+		fmt.Fprintf(out, "  --out pair|sign|full what it does for the page: pair an iPhone (connecting nowhere), *pair and install\n")
+		fmt.Fprintf(out, "                       (the device's ports, Apple's hosts), or anything (for debugging); --config: your own\n")
+		fmt.Fprintf(out, "  --in self|lan|CIDRs  whom it serves: this host itself (a proxy in iSH on the iPhone, reached through\n")
+		fmt.Fprintf(out, "                       LocalDevVPN at %s), *the LAN, or the addresses given\n", onDeviceAddr)
+		fmt.Fprintf(out, "  --ice random|fixed   its link's password: new on every start, or kept so the link keeps working;\n")
+		fmt.Fprintf(out, "                       *fixed with --in self (no one else can use it), *random otherwise\n")
+		fmt.Fprintf(out, "  (* the default)\n\n")
 		fmt.Fprintf(out, "the socket extension (TCP listeners, UDP sockets, multicast) needs allow.listen and allow.udp rules;\n")
 		fmt.Fprintf(out, "the sideinstall template has the ones pairing needs. --check shows what a config allows.\n\n")
 		fmt.Fprintf(out, "setups for Sideinstall Web (pairing, in any of them, needs this host on the iPhone's Wi-Fi):\n")
@@ -157,8 +178,12 @@ func newFlagSet(f *flags, handling flag.ErrorHandling) *flag.FlagSet {
 		fmt.Fprintf(out, "                                   certificate it trusts); installing works if this host reaches the iPhone without NAT\n")
 		fmt.Fprintf(out, "  both          --tailnet --lan    the iPhone runs the Tailscale app; Safari uses the ts.net name; installing over\n")
 		fmt.Fprintf(out, "                                   the tailnet\n")
-		fmt.Fprintf(out, "  pairing only  --pairing          next to a page connected some other way: the page pairs through this\n")
-		fmt.Fprintf(out, "                                   host, which only needs to be on the iPhone's Wi-Fi\n\n")
+		fmt.Fprintf(out, "  helping       wispproxy          on a computer on the iPhone's Wi-Fi: Safari connects over WebRTC with the\n")
+		fmt.Fprintf(out, "                                   printed QR code; pairing and installing go to the iPhone's Wi-Fi address\n")
+		fmt.Fprintf(out, "  pairing only  --out pair         next to a page connected some other way: the page pairs through this\n")
+		fmt.Fprintf(out, "                                   host, which only needs to be on the iPhone's Wi-Fi\n")
+		fmt.Fprintf(out, "  on device     --in self          in iSH on the iPhone itself: Safari connects over WebRTC with the printed\n")
+		fmt.Fprintf(out, "                                   link; installing goes to %s through LocalDevVPN\n\n", onDeviceAddr)
 		if !tailnetBuilt {
 			fmt.Fprintf(out, "this build leaves out the tailnet (-tags no_tailnet): --tailnet and --exit-node fail.\n\n")
 		}
@@ -181,16 +206,11 @@ func parseArgs(args []string, handling flag.ErrorHandling) (*flags, error) {
 	return f, nil
 }
 
-// pairingExcludes are the flags --pairing leaves no room for.
-var pairingExcludes = []string{
-	"config", "dev", "listen", "trust-proxy", "tls-listen", "tls-cert", "tls-key",
-	"acme", "acme-cache", "acme-email", "tailnet", "hostname", "state-dir", "control-url",
-	"ephemeral", "exit-node", "lan",
-}
+// servingFlags are the flags that serve something besides the WebRTC entry.
+var servingFlags = []string{"listen", "tls-cert", "acme", "tailnet", "dev"}
 
-// checkFlags checks the flags go together and applies the --pairing
-// preset and the defaults that depend on others: --rtc's port, --link and
-// --site.
+// checkFlags checks the flags go together and resolves the defaults that
+// depend on others: --out, --in, --ice, --rtc's port, --link and --site.
 func checkFlags(f *flags) error {
 	if !tailnetBuilt {
 		if f.tailnet {
@@ -200,16 +220,49 @@ func checkFlags(f *flags) error {
 			return fmt.Errorf("--exit-node: %w", errNoTailnet)
 		}
 	}
-	if f.pairing {
-		for _, name := range pairingExcludes {
-			if f.set[name] {
-				return fmt.Errorf("--pairing serves only the WebRTC entry, with the pairing template: leave out --%s", name)
-			}
-		}
-		if f.rtcAddr == "" {
-			f.rtcAddr = pairingRTC
+	f.rtcOnly = true
+	for _, name := range servingFlags {
+		if f.set[name] {
+			f.rtcOnly = false
 		}
 	}
+	if f.rtcOnly && f.rtcAddr == "" {
+		f.rtcAddr = pairingRTC
+	}
+	switch {
+	case f.out != "" && f.configPath != "":
+		return errors.New("--out and --config both say what the proxy does: give one")
+	case f.out != "" && f.dev:
+		return errors.New("--dev has its own rules: leave out --out")
+	case f.out != "":
+		if f.out != server.OutboundPair && f.out != server.OutboundSign && f.out != server.OutboundFull {
+			return fmt.Errorf("--out %q: give pair, sign or full", f.out)
+		}
+		f.outbound = f.out
+	case f.configPath == "" && !f.dev && f.rtcOnly:
+		f.outbound = server.OutboundSign
+	default:
+		f.outbound = server.OutboundCustom
+	}
+	inbound, err := parseRTCFrom(cmp.Or(f.in, server.InboundLAN))
+	if err != nil {
+		return fmt.Errorf("--in %w", err)
+	}
+	f.inbound = inbound
+	switch f.ice {
+	case "":
+		f.fixedICE = inbound.selfOnly() || f.rtcState != ""
+	case "fixed":
+		f.fixedICE = true
+	case "random":
+		if f.rtcState != "" || f.rtcRotate {
+			return errors.New("--ice random makes new ones on every start: --rtc-state and --rtc-rotate are for --ice fixed")
+		}
+	default:
+		return fmt.Errorf("--ice %q: give random or fixed", f.ice)
+	}
+	f.pairing = f.outbound == server.OutboundPair
+	f.onDevice = inbound.selfOnly()
 	if f.exitNode != "" && !f.tailnet {
 		return errors.New("--exit-node needs --tailnet: the exit node is used through the proxy's own tailnet node")
 	}
@@ -225,7 +278,7 @@ func checkFlags(f *flags) error {
 	link := f.link
 	if link == "" {
 		link = string(rtc.PageSettings)
-		if f.pairing {
+		if f.outbound == server.OutboundPair {
 			link = string(rtc.PagePair)
 		}
 	}
@@ -244,9 +297,10 @@ func main() {
 	log.SetFlags(log.LstdFlags)
 	args := os.Args[1:]
 	if len(args) == 0 {
-		// Double-clicked (Windows), or started bare: pairing mode, in a
-		// window that stays open on an error.
-		args = []string{"--pairing"}
+		// Double-clicked (Windows), or started bare: the WebRTC entry with
+		// the defaults (pair and install, for the LAN), or what the file's
+		// name says, in a window that stays open on an error.
+		args = namedDefaults(os.Args[0])
 		waitOnError = true
 	}
 	f, err := parseArgs(args, flag.ExitOnError)
@@ -296,7 +350,7 @@ func main() {
 		listen = devListen
 	}
 	if listen == "" && f.tlsCert == "" && f.acmeDomains == "" && !f.tailnet && f.rtcAddr == "" {
-		fmt.Fprintln(os.Stderr, "nothing to serve: give --listen, --tls-cert/--tls-key, --acme, --tailnet, --rtc, --dev or --pairing")
+		fmt.Fprintln(os.Stderr, "nothing to serve: give --listen, --tls-cert/--tls-key, --acme, --tailnet, --rtc or --dev")
 		newFlagSet(&flags{}, flag.ExitOnError).Usage()
 		exit(2)
 	}
@@ -306,8 +360,8 @@ func main() {
 	if !cfg.HasRules() {
 		log.Printf("warning: no allow rules in the config, so every destination is blocked")
 	}
-	if f.pairing {
-		printPairingIntro(os.Stdout)
+	if f.rtcOnly && !f.onDevice {
+		printIntro(os.Stdout, f.outbound)
 	}
 	var entry *rtcEntry
 	if f.rtcAddr != "" {
@@ -317,12 +371,12 @@ func main() {
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	watchHostSubnets(ctx)
 	defer stop()
 
-	opts := server.Options{Config: cfg, Dev: f.dev, LAN: lan, TrustProxy: f.trustProxy, Verbose: f.verbose}
-	if f.pairing {
-		opts.Profile = server.ProfilePairing
-	}
+	opts := server.Options{Config: cfg, Outbound: f.outbound, Inbound: f.inbound.label(), ListenFrom: listenFrom(f.inbound), Dev: f.dev, LAN: lan, TrustProxy: f.trustProxy, Verbose: f.verbose,
+		// Through LocalDevVPN's loop, never relay_ip.
+		Loopbacks: []netip.Addr{loopAddr}}
 	if entry != nil {
 		opts.RTC = &server.RTCInfo{Port: entry.port}
 		opts.Listeners = append(opts.Listeners, "webrtc udp "+entry.describe())
@@ -353,7 +407,7 @@ func main() {
 	case 2:
 		opts.Peers = server.MergePeers(peers...)
 	}
-	if !f.pairing {
+	if !f.rtcOnly || f.verbose {
 		logRouting(f, lan)
 	}
 
@@ -383,7 +437,7 @@ func main() {
 		opts.Listeners = append(opts.Listeners, "tailnet "+f.hostname+":443 ("+cert+")")
 	}
 	srv := server.New(opts)
-	if !f.pairing || f.verbose {
+	if !f.rtcOnly || f.verbose {
 		log.Printf("wispproxy %s\n%s", server.Version, indent(cfg.Summary()))
 	}
 
@@ -519,11 +573,20 @@ func logRouting(f *flags, lan bool) {
 	}
 }
 
-// loadConfig reads --config and applies the --dev preset, or makes
-// --pairing's config: the pairing template alone.
+// listenFrom is whom pages' listeners take connections from (--in), on top
+// of the allow.listen rules' own `from`; nil when that says it all (lan).
+func listenFrom(in rtcFrom) func(netip.Addr) bool {
+	if in.label() == server.InboundLAN {
+		return nil
+	}
+	return func(a netip.Addr) bool { return in.allows(a, isSelfNow) }
+}
+
+// loadConfig makes --out's config, or reads --config and applies the
+// --dev preset.
 func loadConfig(f *flags) (*config.Config, error) {
-	if f.pairing {
-		return pairingConfig()
+	if f.outbound != server.OutboundCustom {
+		return outboundConfig(f.outbound)
 	}
 	cfg := &config.Config{Limits: config.DefaultLimits()}
 	if f.configPath != "" {

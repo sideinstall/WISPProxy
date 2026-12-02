@@ -1,5 +1,5 @@
 # wispproxy on the systems it ships for: go vet and the tests, in the full
-# build and the lite one (-tags no_tailnet, what pairing mode's installer
+# build and the lite one (-tags no_tailnet, what the Sideinstall Web relay's installer
 # runs), with the race detector where it needs no C toolchain; and the Rust
 # relay-config crate the Go config package is a port of.
 name: ci

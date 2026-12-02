@@ -2,7 +2,7 @@
 # (Go cross-compiles the Linux and Windows ones with CGO off; lipo makes the
 # universal macOS one), and they are attached with their SHA256SUMS:
 #   wispproxy-linux-x86_64, -linux-aarch64, -macos, -windows-x86_64.exe
-#   wispproxy-lite-*   the same without the tailnet (-tags no_tailnet): pairing mode, run by install.sh
+#   wispproxy-lite-*   the same without the tailnet (-tags no_tailnet): the Sideinstall Web relay, run by install.sh
 #   wispproxy-lite-linux-i386   also 32-bit x86 Linux, for iSH
 # The tag must match the version the proxy reports (server.Version).
 name: release

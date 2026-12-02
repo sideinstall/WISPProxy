@@ -48,7 +48,7 @@ func (r *fakeResolver) resolve(_ context.Context, names []string) (map[string][]
 }
 
 // The knocks: five signed binding requests from the entry's socket, 400 ms
-// apart, to each candidate the answer leaves after mDNS and --rtc-from;
+// apart, to each candidate the answer leaves after mDNS and --in;
 // the page's response is recognised.
 func TestKnockPackets(t *testing.T) {
 	e := startEntry(t, nil)
@@ -131,7 +131,7 @@ func TestKnockPackets(t *testing.T) {
 	for _, want := range []string{
 		pageName + " is 127.0.0.1",
 		gone + ": no mDNS answer; skipped",
-		"192.0.2.23: not an address --rtc-from allows",
+		"192.0.2.23: not an address --in allows",
 		"[::1]:9: no socket of its family (and scope)",
 		"done knocking on page " + pageUfrag + " (5 sent)",
 	} {

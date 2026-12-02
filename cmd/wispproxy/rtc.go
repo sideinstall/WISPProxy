@@ -12,12 +12,10 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/sideinstall/WISPProxy/config"
 	"github.com/sideinstall/WISPProxy/mdns"
 	"github.com/sideinstall/WISPProxy/netif"
 	"github.com/sideinstall/WISPProxy/rtc"
@@ -44,13 +42,18 @@ type rtcEntry struct {
 	// ephemeral: the state is this run's only (--pairing without
 	// --rtc-state).
 	ephemeral bool
-	from      []netip.Prefix // --rtc-from; nil: local addresses
+	from      rtcFrom // --rtc-from, or its default
 	site      string
 	page      rtc.Page
-	// pairing prints for people (--pairing): steps, the QR code and the
+	// steps: the proxy serves only this entry, so it prints for people:
+	// steps, the QR code and the link, on stdout.
+	steps bool
+	// pairing prints for people (--out pair): steps, the QR code and the
 	// link on stdout.
 	pairing bool
-	verbose bool
+	// onDevice: the page is on this device (--on-device), so no QR code.
+	onDevice bool
+	verbose  bool
 	// answers: pages' answers are read from standard input.
 	answers bool
 	// resolve looks up the mDNS names in pages' answers.
@@ -70,13 +73,21 @@ type rtcEntry struct {
 	// unlisted: this host's addresses can't be listed (iSH), so the
 	// sockets are on 0.0.0.0 and ::.
 	unlisted bool
+	// selfAddrs are this host's addresses for --rtc-from self: as listed,
+	// or where they can't be, the default route's.
+	selfAddrs []netip.Addr
 }
+
+// loopAddr is where LocalDevVPN loops this device's own traffic back
+// from: a page on the device reaches the proxy there on any network.
+var loopAddr = netip.MustParseAddr(onDeviceAddr)
 
 func newRTCEntry(f *flags) (*rtcEntry, error) {
 	if err := rtc.CheckSite(f.site); err != nil {
 		return nil, fmt.Errorf("--site %q: %w", f.site, err)
 	}
-	e := &rtcEntry{site: f.site, page: f.linkPage, pairing: f.pairing, verbose: f.verbose, failed: map[netip.Addr]bool{}}
+	e := &rtcEntry{site: f.site, page: f.linkPage, steps: f.rtcOnly && !f.onDevice, pairing: f.pairing, onDevice: f.onDevice,
+		from: f.inbound, verbose: f.verbose, failed: map[netip.Addr]bool{}}
 	e.resolve = func(ctx context.Context, names []string) (map[string][]netip.Addr, error) {
 		return mdns.Resolve(ctx, names, mdns.ResolveWait)
 	}
@@ -95,21 +106,12 @@ func newRTCEntry(f *flags) (*rtcEntry, error) {
 			e.host = netip.Addr{}
 		}
 	}
-	if f.rtcFrom != "" {
-		for _, c := range splitList(f.rtcFrom) {
-			cidr, err := config.ParseCidr(c)
-			if err != nil {
-				return nil, fmt.Errorf("--rtc-from: %w", err)
-			}
-			e.from = append(e.from, cidr.Prefix())
-		}
-	}
 	if err := e.loadState(f); err != nil {
 		return nil, err
 	}
 	e.srv = rtc.NewServer(rtc.Options{
 		State: e.state,
-		From:  e.from,
+		Allow: func(a netip.Addr) bool { return e.from.allows(a, e.isSelf) },
 		Serve: func(ch *rtc.Channel, remote string) {
 			if s := e.wisp.Load(); s != nil {
 				s.ServeChannel(ch, remote)
@@ -140,9 +142,9 @@ func newRTCEntry(f *flags) (*rtcEntry, error) {
 }
 
 // loadState reads or makes the entry's ufrag, password and certificate:
-// --rtc-state's, or with --pairing and no --rtc-state new ones for this run.
+// --rtc-state's (--ice fixed), or new ones for this run (--ice random).
 func (e *rtcEntry) loadState(f *flags) error {
-	if f.pairing && f.rtcState == "" {
+	if !f.fixedICE {
 		st, err := rtc.NewState()
 		if err != nil {
 			return err
@@ -154,7 +156,15 @@ func (e *rtcEntry) loadState(f *flags) error {
 	if path == "" {
 		var err error
 		if path, err = rtc.DefaultStatePath(); err != nil {
-			return fmt.Errorf("no --rtc-state and no user config dir: %w", err)
+			// No $HOME (a bare shell in an app, say): a link for this run
+			// only beats not starting.
+			st, nerr := rtc.NewState()
+			if nerr != nil {
+				return nerr
+			}
+			log.Printf("warning: no user config dir (%v): the link is new on every start; set $HOME or --rtc-state to keep it", err)
+			e.state, e.ephemeral = st, true
+			return nil
 		}
 	}
 	st, created, err := rtc.LoadState(path, f.rtcRotate)
@@ -173,15 +183,17 @@ func (e *rtcEntry) loadState(f *flags) error {
 // localAddrs are the addresses to have a socket on: --rtc's, or every
 // address of this host's up interfaces. Where those can't be listed (iSH:
 // no netlink), or there are none, 0.0.0.0 and ::, which the link names by
-// the default route's address.
+// the default route's address. For --rtc-from self it also notes this
+// host's addresses, each time.
 func (e *rtcEntry) localAddrs() []netip.Addr {
 	if e.host.IsValid() {
+		if e.from.self {
+			e.noteSelf(listHostAddrs())
+		}
 		return []netip.Addr{e.host}
 	}
-	addrs, err := hostAddrs()
-	if err == nil && len(addrs) == 0 {
-		err = errors.New("none found")
-	}
+	addrs, err := listHostAddrs()
+	e.noteSelf(addrs, err)
 	e.mu.Lock()
 	was := e.unlisted
 	e.unlisted = err != nil
@@ -196,6 +208,70 @@ func (e *rtcEntry) localAddrs() []netip.Addr {
 		log.Printf("warning: --rtc: can't list this host's addresses (%v): listening on 0.0.0.0 (and [::]) instead, with the default route's address in the link", err)
 	}
 	return []netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified()}
+}
+
+// listHostAddrs lists this host's addresses; none is an error too.
+func listHostAddrs() ([]netip.Addr, error) {
+	addrs, err := hostAddrs()
+	if err == nil && len(addrs) == 0 {
+		err = errors.New("none found")
+	}
+	return addrs, err
+}
+
+// noteSelf keeps this host's addresses for --rtc-from self: addrs, or if
+// they couldn't be listed, the default route's.
+func (e *rtcEntry) noteSelf(addrs []netip.Addr, err error) {
+	if !e.from.self {
+		return
+	}
+	var self []netip.Addr
+	if err == nil {
+		for _, a := range addrs {
+			self = append(self, a.Unmap().WithZone(""))
+		}
+	} else if a, err := defaultRoute(); err == nil {
+		self = []netip.Addr{a}
+	}
+	e.mu.Lock()
+	e.selfAddrs = self
+	e.mu.Unlock()
+}
+
+// isSelf reports whether a is this host itself (--rtc-from self):
+// loopback, one of its addresses, or loopAddr, which LocalDevVPN loops
+// this device's own packets back from. A LAN host may forge a check from
+// 10.7.0.1 (it needs the link's password too), but it can't finish ICE and
+// DTLS: while LocalDevVPN is connected, the answers to 10.7.0.1 go into
+// its tunnel, back to this device.
+func (e *rtcEntry) isSelf(a netip.Addr) bool {
+	a = a.Unmap().WithZone("")
+	if a.IsLoopback() || a == loopAddr {
+		return true
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Contains(e.selfAddrs, a)
+}
+
+// isSelfNow reports whether a is this host itself, as isSelf does, with
+// this host's addresses read now: for pages' listeners (--in self), where a
+// connection is rare.
+func isSelfNow(a netip.Addr) bool {
+	a = a.Unmap().WithZone("")
+	if a.IsLoopback() || a == loopAddr {
+		return true
+	}
+	if addrs, err := listHostAddrs(); err == nil {
+		for _, h := range addrs {
+			if h.Unmap().WithZone("") == a {
+				return true
+			}
+		}
+		return false
+	}
+	d, err := defaultRoute()
+	return err == nil && d == a
 }
 
 // logFailed logs the addresses that couldn't be bound, each once until it
@@ -228,14 +304,7 @@ func (e *rtcEntry) describe() string {
 func (e *rtcEntry) start(ctx context.Context, srv *server.Server) {
 	e.wisp.Store(srv)
 	e.answers = answersFrom(os.Stdin)
-	from := "local addresses"
-	if e.from != nil {
-		list := make([]string, len(e.from))
-		for i, p := range e.from {
-			list[i] = p.String()
-		}
-		from = strings.Join(list, ", ")
-	}
+	from := e.from.String()
 	if runtime.GOOS == "windows" && !e.pairing {
 		log.Print(firewallHint)
 	}
@@ -324,15 +393,19 @@ func (e *rtcEntry) addTailnet(node *tailnetNode) {
 
 // linkAddrs are the link's addresses: --rtc's own, or the IPv4 addresses
 // of the LAN interfaces that have a socket (with a socket on 0.0.0.0, the
-// default route's), and the tailnet's.
+// default route's), and the tailnet's. On-device, loopAddr comes first:
+// the same on every network.
 func (e *rtcEntry) linkAddrs() []netip.AddrPort {
 	port := uint16(e.port)
 	if e.host.IsValid() {
 		return []netip.AddrPort{netip.AddrPortFrom(e.host, port)}
 	}
 	var out []netip.AddrPort
+	if e.onDevice {
+		out = append(out, netip.AddrPortFrom(loopAddr, port))
+	}
 	if e.socks.Has(netip.IPv4Unspecified()) {
-		if a, err := defaultRoute(); err == nil {
+		if a, err := defaultRoute(); err == nil && a != loopAddr {
 			out = append(out, netip.AddrPortFrom(a, port))
 		}
 	} else {
@@ -342,7 +415,7 @@ func (e *rtcEntry) linkAddrs() []netip.AddrPort {
 		}
 		for _, lan := range lans {
 			for _, a := range lan.IPv4() {
-				if e.socks.Has(a) {
+				if e.socks.Has(a) && !(e.onDevice && a == loopAddr) {
 					out = append(out, netip.AddrPortFrom(a, port))
 				}
 			}
@@ -358,9 +431,10 @@ func (e *rtcEntry) linkAddrs() []netip.AddrPort {
 }
 
 // printLink prints the link and its QR code, unless its addresses are the
-// ones printed last: in pairing mode with the steps to pair, on stdout;
-// otherwise in the log, the QR code on stderr. Without an address it says
-// so, and the link comes once there is one.
+// ones printed last: serving only this entry, with the steps, on stdout;
+// otherwise in the log, the QR code on stderr (none on-device, where there
+// is nothing to scan it with). Without an address it says so, and the link
+// comes once there is one.
 func (e *rtcEntry) printLink() {
 	addrs := e.linkAddrs()
 	e.mu.Lock()
@@ -375,7 +449,7 @@ func (e *rtcEntry) printLink() {
 		return
 	}
 	if len(addrs) == 0 {
-		if e.pairing {
+		if e.steps {
 			printNoAddress(os.Stdout)
 		} else {
 			log.Printf("warning: --rtc: no LAN interface (up, multicast, not a tunnel, with a private IPv4 address) yet, so no link: it is printed once one comes up")
@@ -383,13 +457,21 @@ func (e *rtcEntry) printLink() {
 		return
 	}
 	link := rtc.Link(e.site, e.page, addrs, e.state)
-	if e.pairing {
-		printPairingLink(os.Stdout, link, again, e.ephemeral, e.answers)
+	if e.steps {
+		printLinkSteps(os.Stdout, link, e.pairing, again, e.ephemeral, e.answers)
 		return
 	}
 	what := "WebRTC link"
 	if again {
 		what = "WebRTC link, with the addresses this host has now"
+	}
+	if e.onDevice {
+		note := "It works from this device: at " + onDeviceAddr + " while LocalDevVPN is connected, otherwise at its Wi-Fi address."
+		if e.from.selfOnly() {
+			note += " Other devices can't use it (--in self); --in lan lets the LAN in."
+		}
+		log.Printf("%s: open it in Safari on this device. It holds the entry's password, so share it only like one:\n  %s\n%s", what, link, note)
+		return
 	}
 	log.Printf("%s; it holds the entry's password, so share it only like one:\n  %s", what, link)
 	if qr, err := rtc.QR(link, colors(os.Stderr)); err == nil {

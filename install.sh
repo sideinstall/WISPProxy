@@ -1,18 +1,30 @@
 #!/bin/sh
-# wispproxy in pairing mode, in place of Sideinstall Web's pairing helper:
-# downloads the small build for this machine (wispproxy-lite, without the
-# tailnet) from the latest release of https://github.com/sideinstall/WISPProxy,
-# checks it against the release's SHA256SUMS, and runs it with --pairing.
-# A site publishing Sideinstall Web serves this script as relay.sh, with its
+# wispproxy for Sideinstall Web: downloads the small build for this machine
+# (wispproxy-lite, without the tailnet) from the latest release of
+# https://github.com/sideinstall/WISPProxy, checks it against the release's
+# SHA256SUMS, and runs it. By default it helps an iPhone on this machine's
+# Wi-Fi: the page pairs and installs through it (--out sign --in lan). A
+# site publishing Sideinstall Web serves this script as relay.sh, with its
 # own address below, so the QR code opens that site. Options go to
-# wispproxy, after --pairing:
+# wispproxy:
 #
 #   curl -fsSL https://sideinstall.github.io/relay.sh | sh
-#   curl -fsSL https://sideinstall.github.io/relay.sh | sh -s -- --rtc :50892
+#   curl -fsSL https://sideinstall.github.io/relay.sh | sh -s -- --out pair
 #   wget -qO- https://sideinstall.github.io/relay.sh | sh   # iSH, without curl
 #
-# In iSH (an x86 Linux App on the iPhone itself) it runs the 32-bit x86
-# build and keeps iSH running in the background while Safari is in front.
+# For the device it runs on alone, as on an iPhone in iSH (an x86 Linux
+# App): `sh -s -- --in self`. The page in Safari on that device then pairs
+# and installs onto it through LocalDevVPN. With --in self it keeps the
+# build in ~/.local/bin and offers to start the relay whenever the shell
+# opens.
+#
+# --keepalive <method> is for this script, not wispproxy: how the App it
+# runs in keeps running while Safari is in front, which each App does its
+# own way. ish: read iSH's /dev/location in the background (iSH's Location
+# access set to Always). none, the default: nothing, as on an iPad with the
+# App and Safari side by side, or on a computer.
+#
+#   wget -qO- https://sideinstall.github.io/relay.sh | sh -s -- --in self --keepalive ish
 #
 # $WISPPROXY_BASE downloads from elsewhere (a file:// URL of a dist/ folder,
 # to try a local build with curl).
@@ -24,13 +36,8 @@ base="${WISPPROXY_BASE:-$releases}"
 site="${SIW_SITE:-https://sideinstall.github.io/}" # published-site
 os=$(uname -s)
 arch=$(uname -m)
-# iSH: its kernel release ends in -ish; any 32-bit x86 Linux gets the same build.
-ish=
-case "$(uname -r)" in *-ish) ish=1 ;; esac
-case "$arch" in i386 | i486 | i586 | i686) ish=1 ;; esac
-[ -n "$ish" ] && os=Linux arch=i386
 case "$os-$arch" in
-  Linux-i386) file=wispproxy-lite-linux-i386 ;;
+  Linux-i386 | Linux-i486 | Linux-i586 | Linux-i686) file=wispproxy-lite-linux-i386 ;;
   Linux-x86_64 | Linux-amd64) file=wispproxy-lite-linux-x86_64 ;;
   Linux-aarch64 | Linux-arm64) file=wispproxy-lite-linux-aarch64 ;;
   Darwin-*) file=wispproxy-lite-macos ;;
@@ -40,7 +47,7 @@ case "$os-$arch" in
     ;;
   *)
     echo "No wispproxy build for $os $arch. With Go installed:" >&2
-    echo "  go install -tags no_tailnet github.com/sideinstall/WISPProxy/cmd/wispproxy@latest && wispproxy --pairing" >&2
+    echo "  go install -tags no_tailnet github.com/sideinstall/WISPProxy/cmd/wispproxy@latest && wispproxy" >&2
     exit 1
     ;;
 esac
@@ -69,7 +76,58 @@ sha256() {
   fi
 }
 
+# --keepalive <method> comes out of the options; the rest go to wispproxy.
+keepalive=
+n=$#
+while [ "$n" -gt 0 ]; do
+  a=$1
+  shift
+  n=$((n - 1))
+  case "$a" in
+    --keepalive=*) keepalive=${a#--keepalive=} ;;
+    --keepalive)
+      if [ "$n" -eq 0 ]; then
+        echo "--keepalive needs a method: ish or none." >&2
+        exit 2
+      fi
+      keepalive=$1
+      shift
+      n=$((n - 1))
+      ;;
+    *) set -- "$@" "$a" ;;
+  esac
+done
+case "$keepalive" in
+  "" | none) keepalive= ;;
+  ish)
+    if [ ! -e /dev/location ]; then
+      echo "--keepalive ish reads iSH's /dev/location, which isn't here: this isn't iSH." >&2
+      exit 2
+    fi
+    ;;
+  *)
+    echo "No --keepalive method $keepalive: there are ish and none." >&2
+    exit 2
+    ;;
+esac
+
+# --in self: the relay is for this device alone, kept to start again.
+self=
+prev=
+for a in "$@"; do
+  case "$prev $a" in "--in self" | *" --in=self") self=1 ;; esac
+  prev=$a
+done
 bin="${TMPDIR:-/tmp}/sideinstall-wispproxy-lite"
+if [ -n "$self" ]; then
+  mkdir -p "$HOME/.local/bin"
+  bin="$HOME/.local/bin/wispproxy"
+  if pgrep -f "$bin" >/dev/null 2>&1; then
+    echo "wispproxy is running already (started when the shell opened). Its link, which keeps working:" >&2
+    grep -o "https://[^ ]*rtc=[^ ]*" "$HOME/.wispproxy.log" 2>/dev/null | tail -n 1 >&2
+    exit 0
+  fi
+fi
 fetch "$base/$file" "$bin.part"
 fetch "$base/SHA256SUMS" "$bin.sums"
 want=$(awk -v f="$file" '$2 == f || $2 == "*" f { print $1 }' "$bin.sums")
@@ -89,15 +147,49 @@ chmod +x "$bin.part"
 mv "$bin.part" "$bin"
 SIW_SITE="$site"
 export SIW_SITE
-if [ -z "$ish" ]; then
-  exec "$bin" --pairing "$@"
+# --in self: offer to start the relay whenever the shell opens (the script
+# came through a pipe, so the answer comes from the terminal).
+quote() { printf "'%s'" "$(printf %s "$1" | sed "s/'/'\\\\''/g")"; }
+if [ -n "$self" ]; then
+  profile="$HOME/.profile"
+  marker="# >>> wispproxy (Sideinstall Web) >>>"
+  if ! grep -qF "$marker" "$profile" 2>/dev/null && [ -r /dev/tty ]; then
+    printf "Start the relay whenever this shell opens? [Y/n] " >&2
+    read -r answer </dev/tty || answer=n
+    case "$answer" in
+      [nN]*) ;;
+      *)
+        args=
+        for a in "$@"; do args="$args $(quote "$a")"; done
+        {
+          echo
+          echo "$marker"
+          echo "# Starts the relay for Safari when the shell opens. Delete these lines to stop that."
+          echo "if ! pgrep -f $(quote "$bin") >/dev/null 2>&1; then"
+          if [ "$keepalive" = ish ]; then
+            echo "  cat /dev/location >/dev/null 2>&1 &"
+          fi
+          echo "  SIW_SITE=$(quote "$site") nohup $(quote "$bin")$args >>\"\$HOME/.wispproxy.log\" 2>&1 &"
+          echo "  echo \"wispproxy is running for Safari (log: ~/.wispproxy.log)\""
+          echo "fi"
+          echo "# <<< wispproxy (Sideinstall Web) <<<"
+        } >>"$profile"
+        echo "Added to $profile: the relay starts whenever the shell opens. Delete the wispproxy lines there to stop that." >&2
+        ;;
+    esac
+  fi
+  echo "Connect LocalDevVPN before installing apps." >&2
 fi
-# iSH stops when Safari comes to the front unless it reads the location.
+if [ -z "$keepalive" ]; then
+  exec "$bin" "$@"
+fi
+# --keepalive ish: iSH stops when Safari comes to the front unless it reads
+# the location.
 echo "iSH: set iSH's Location access to Always (iOS Settings) so it keeps running beside Safari, and allow Local Network when asked." >&2
 cat /dev/location >/dev/null 2>&1 &
-keepalive=$!
-trap 'kill "$keepalive" 2>/dev/null' EXIT
+reader=$!
+trap 'kill "$reader" 2>/dev/null' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
-"$bin" --pairing "$@"
+"$bin" "$@"

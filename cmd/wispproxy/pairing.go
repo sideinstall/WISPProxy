@@ -1,57 +1,63 @@
 package main
 
-// Pairing mode (--pairing, docs/sockets.md): a proxy that only lets a page
-// pair an iPhone on this host's LAN, in place of the old pairing helper
-// (sideinstall/PairingHelper). It prints for people, not for a log: what to
-// do, the QR code to scan and the link.
+// What a proxy serving only the WebRTC entry prints for people, not for a
+// log: what to do, the QR code to scan and the link. --out pair lets a
+// page pair an iPhone on this host's LAN (in place of the old pairing
+// helper); --out sign is the page's connection, to pair and install.
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"os"
 	"runtime"
 
-	"github.com/sideinstall/WISPProxy/config"
 	"github.com/sideinstall/WISPProxy/rtc"
 	"github.com/sideinstall/WISPProxy/server"
 )
 
-// pairingRTC is --pairing's WebRTC entry: the pairing helper's page port.
-const pairingRTC = ":50891"
-
-// pairingConfig is --pairing's config: the pairing template alone, with
-// the default limits and no origins (there is no WebSocket).
-func pairingConfig() (*config.Config, error) {
-	if _, ok := config.Lookup("pairing"); !ok {
-		return nil, errors.New("--pairing: the pairing template isn't built into this proxy (it was built with -tags no_pairing_template)")
-	}
-	return config.Parse(`templates = ["pairing"]`)
-}
-
 // firewallHint is what to do when Windows asks about the proxy listening.
 const firewallHint = "If Windows asks whether to allow wispproxy on networks, allow it (private networks is enough)."
 
-// printPairingIntro says what pairing mode is, before it starts.
-func printPairingIntro(w io.Writer) {
-	fmt.Fprintf(w, "wispproxy %s, pairing mode: a page pairs an iPhone on this network through this computer.\n", server.Version)
-	fmt.Fprintln(w, "It lets the page listen for the iPhone and announce itself here, and connects nowhere else.")
+// printIntro says what the proxy does, before it starts: out is --out.
+func printIntro(w io.Writer, out string) {
+	switch out {
+	case server.OutboundPair:
+		fmt.Fprintf(w, "wispproxy %s: a page pairs an iPhone on this network through this computer.\n", server.Version)
+		fmt.Fprintln(w, "It lets the page listen for the iPhone and announce itself here, and connects nowhere else (--out pair).")
+	default:
+		fmt.Fprintf(w, "wispproxy %s: a page pairs an iPhone on this network and installs apps onto it through this computer.\n", server.Version)
+		fmt.Fprintln(w, "It lets the page reach the iPhone's own ports and Apple's servers (--out sign).")
+		if out == server.OutboundFull {
+			fmt.Fprintln(w, "--out full: the page may connect anywhere through it. That is for debugging; don't leave it running.")
+		}
+	}
 	if runtime.GOOS == "windows" {
 		fmt.Fprintln(w, firewallHint)
 	}
 	fmt.Fprintln(w)
 }
 
-// printPairingLink prints the steps to pair, the link's QR code and the
-// link. again: the addresses changed since the last one; ephemeral: the
-// link works for this run only; answers: a page's answer may be pasted.
-func printPairingLink(w io.Writer, link string, again, ephemeral, answers bool) {
+// printLinkSteps prints the steps, the link's QR code and the link. pair:
+// --out pair (the link opens the pairing page; else the page takes this
+// computer as its connection); again: the addresses changed since the last
+// one; ephemeral: the link works for this run only; answers: a page's
+// answer may be pasted.
+func printLinkSteps(w io.Writer, link string, pair, again, ephemeral, answers bool) {
 	if again {
 		fmt.Fprintln(w, "This computer's addresses changed. Scan this new QR code instead:")
 	} else {
-		fmt.Fprintln(w, "To pair an iPhone:")
+		if pair {
+			fmt.Fprintln(w, "To pair an iPhone:")
+		} else {
+			fmt.Fprintln(w, "To pair an iPhone and install apps onto it:")
+		}
 		fmt.Fprintln(w, "  1. Keep this window open, with this computer on the iPhone's Wi-Fi.")
-		fmt.Fprintln(w, "  2. Scan this QR code with the iPhone's camera. It opens the page, which connects to this computer:")
+		if pair {
+			fmt.Fprintln(w, "  2. Scan this QR code with the iPhone's camera. It opens the page, which connects to this computer:")
+		} else {
+			fmt.Fprintln(w, "  2. Scan this QR code with the iPhone's camera. It opens the page, which takes this computer as its")
+			fmt.Fprintln(w, "     connection (Settings › Connection):")
+		}
 	}
 	fmt.Fprintln(w)
 	color := false
@@ -66,17 +72,23 @@ func printPairingLink(w io.Writer, link string, again, ephemeral, answers bool) 
 	if again {
 		return
 	}
-	fmt.Fprintln(w, "  3. On the iPhone, open Settings › Privacy & Security › Developer Mode and tap")
-	fmt.Fprintln(w, "     \"Pair with …\" (the name the page announces).")
-	fmt.Fprintln(w, "  4. Type the code the page shows.")
+	if pair {
+		fmt.Fprintln(w, "  3. On the iPhone, open Settings › Privacy & Security › Developer Mode and tap")
+		fmt.Fprintln(w, "     \"Pair with …\" (the name the page announces).")
+		fmt.Fprintln(w, "  4. Type the code the page shows.")
+	} else {
+		fmt.Fprintln(w, "  3. Pair: in the page, Devices › Add an iPhone › Wireless Pair › Direct; then on the iPhone, Settings ›")
+		fmt.Fprintln(w, "     Privacy & Security › Developer Mode › \"Pair with …\", and type the code the page shows.")
+		fmt.Fprintln(w, "  4. Install apps from the page.")
+	}
 	fmt.Fprintln(w)
 	if answers {
 		fmt.Fprintln(w, answerHint)
 	}
 	if ephemeral {
-		fmt.Fprintln(w, "The link holds a password for this run only: each start makes a new QR code.")
+		fmt.Fprintln(w, "The link holds a password for this run only: each start makes a new QR code (--ice random).")
 	} else {
-		fmt.Fprintln(w, "The link holds a password: share it only with your own devices.")
+		fmt.Fprintln(w, "The link holds a password and keeps working across restarts (--ice fixed): share it only with your own devices.")
 	}
 	fmt.Fprintln(w, "Ctrl+C, or closing this window, stops it.")
 	fmt.Fprintln(w)

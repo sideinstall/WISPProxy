@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/sideinstall/WISPProxy/rtc"
+	"github.com/sideinstall/WISPProxy/server"
 )
 
 // parse parses and checks a command line as main does.
@@ -19,32 +20,72 @@ func parse(t *testing.T, args ...string) (*flags, error) {
 	return f, checkFlags(f)
 }
 
-func TestPairingPreset(t *testing.T) {
+// The three settings and their defaults: serving only the WebRTC entry
+// (also bare), sign for the LAN with a link that changes on every start.
+func TestModes(t *testing.T) {
 	t.Setenv("SIW_SITE", "")
-	f, err := parse(t, "--pairing")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if f.rtcAddr != ":50891" || f.linkPage != rtc.PagePair || f.site != rtc.DefaultSite || f.rtcState != "" {
-		t.Errorf("--pairing: rtc %q, link %q, site %q, state %q", f.rtcAddr, f.linkPage, f.site, f.rtcState)
-	}
-	// What it leaves room for.
-	f, err = parse(t, "--pairing", "--rtc", "192.0.2.10:50892", "--rtc-state", "rtc.json", "--rtc-from", "192.0.2.0/24",
-		"--site", "https://example.org/app/", "--link", "settings", "-v")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if f.rtcAddr != "192.0.2.10:50892" || f.linkPage != rtc.PageSettings || f.site != "https://example.org/app/" {
-		t.Errorf("rtc %q, link %q, site %q", f.rtcAddr, f.linkPage, f.site)
-	}
-	// And what it doesn't: no WebSocket, no tailnet, no other rules.
-	for _, args := range [][]string{
-		{"--config", "wispproxy.toml"}, {"--dev"}, {"--listen", ":8790"}, {"--tls-cert", "c.pem", "--tls-key", "k.pem"},
-		{"--acme", "wisp.example.com"}, {"--tailnet"}, {"--exit-node", "exit1"}, {"--lan"}, {"--tls-listen", ":8443"},
+	for _, tc := range []struct {
+		args            []string
+		out, in         string
+		fixed, onDevice bool
+		page            rtc.Page
+	}{
+		{nil, server.OutboundSign, server.InboundLAN, false, false, rtc.PageSettings},
+		{[]string{"--out", "pair"}, server.OutboundPair, server.InboundLAN, false, false, rtc.PagePair},
+		{[]string{"--out", "full"}, server.OutboundFull, server.InboundLAN, false, false, rtc.PageSettings},
+		{[]string{"--in", "self"}, server.OutboundSign, server.InboundSelf, true, true, rtc.PageSettings},
+		{[]string{"--in", "self", "--ice", "random"}, server.OutboundSign, server.InboundSelf, false, true, rtc.PageSettings},
+		{[]string{"--in", "lan", "--ice", "fixed"}, server.OutboundSign, server.InboundLAN, true, false, rtc.PageSettings},
+		{[]string{"--in", "192.0.2.0/24"}, server.OutboundSign, server.InboundCustom, false, false, rtc.PageSettings},
+		{[]string{"--in", "self,lan"}, server.OutboundSign, server.InboundCustom, false, false, rtc.PageSettings},
+		{[]string{"--rtc-state", "rtc.json"}, server.OutboundSign, server.InboundLAN, true, false, rtc.PageSettings},
+		{[]string{"--out", "pair", "--in", "self"}, server.OutboundPair, server.InboundSelf, true, true, rtc.PagePair},
 	} {
-		_, err := parse(t, append([]string{"--pairing"}, args...)...)
-		if err == nil || !strings.Contains(err.Error(), "--pairing") && !strings.Contains(err.Error(), "not in this build") {
-			t.Errorf("--pairing %v: %v", args, err)
+		f, err := parse(t, tc.args...)
+		if err != nil {
+			t.Errorf("%v: %v", tc.args, err)
+			continue
+		}
+		if !f.rtcOnly || f.rtcAddr != pairingRTC || f.outbound != tc.out || f.inbound.label() != tc.in ||
+			f.fixedICE != tc.fixed || f.onDevice != tc.onDevice || f.linkPage != tc.page ||
+			f.pairing != (tc.out == server.OutboundPair) || f.site != rtc.DefaultSite {
+			t.Errorf("%v: rtc %q out %q in %q fixed %v on-device %v page %q", tc.args, f.rtcAddr, f.outbound,
+				f.inbound.label(), f.fixedICE, f.onDevice, f.linkPage)
+		}
+	}
+
+	// Serving more than the WebRTC entry: rules from --config or --out only.
+	f, err := parse(t, "--listen", "127.0.0.1:8790", "--config", "c.toml")
+	if err != nil || f.rtcOnly || f.rtcAddr != "" || f.outbound != server.OutboundCustom {
+		t.Errorf("--listen --config: %+v %v", f, err)
+	}
+	f, err = parse(t, "--listen", "127.0.0.1:8790")
+	if err != nil || f.outbound != server.OutboundCustom {
+		t.Errorf("--listen: %+v %v", f, err)
+	}
+	f, err = parse(t, "--listen", "127.0.0.1:8790", "--out", "sign", "--rtc", ":8791")
+	if err != nil || f.rtcOnly || f.outbound != server.OutboundSign || f.rtcAddr != ":8791" {
+		t.Errorf("--listen --out sign: %+v %v", f, err)
+	}
+	f, err = parse(t, "--config", "c.toml")
+	if err != nil || !f.rtcOnly || f.outbound != server.OutboundCustom {
+		t.Errorf("--config alone: %+v %v", f, err)
+	}
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--out", "sign", "--config", "c.toml"}, "--config"},
+		{[]string{"--out", "pair", "--dev"}, "--dev"},
+		{[]string{"--out", "everything"}, "--out"},
+		{[]string{"--in", "neighbours"}, "--in"},
+		{[]string{"--ice", "sometimes"}, "--ice"},
+		{[]string{"--ice", "random", "--rtc-state", "rtc.json"}, "--ice"},
+		{[]string{"--ice", "random", "--rtc-rotate"}, "--ice"},
+	} {
+		if _, err := parse(t, tc.args...); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: %v", tc.args, err)
 		}
 	}
 }
@@ -58,8 +99,10 @@ func TestLinkPage(t *testing.T) {
 		{[]string{"--rtc", ":8791"}, rtc.PageSettings},
 		{[]string{"--rtc", ":8791", "--link", "pair"}, rtc.PagePair},
 		{[]string{"--rtc", ":8791", "--link", "settings"}, rtc.PageSettings},
-		{[]string{"--pairing"}, rtc.PagePair},
-		{[]string{"--pairing", "--link", "settings"}, rtc.PageSettings},
+		{[]string{"--out", "pair"}, rtc.PagePair},
+		{[]string{"--out", "pair", "--link", "settings"}, rtc.PageSettings},
+		{[]string{"--in", "self"}, rtc.PageSettings},
+		{[]string{"--in", "self", "--link", "pair"}, rtc.PagePair},
 	} {
 		f, err := parse(t, tc.args...)
 		if err != nil || f.linkPage != tc.want {
@@ -112,7 +155,7 @@ func TestDefaultSite(t *testing.T) {
 		t.Errorf("$SIW_SITE: %q", got)
 	}
 	// --site wins.
-	f, err := parse(t, "--pairing", "--site", "https://example.com/")
+	f, err := parse(t, "--out", "pair", "--site", "https://example.com/")
 	if err != nil || f.site != "https://example.com/" {
 		t.Errorf("--site: %v %v", f, err)
 	}

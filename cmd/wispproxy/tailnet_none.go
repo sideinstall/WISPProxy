@@ -3,7 +3,7 @@
 package main
 
 // A build without the tailnet (-tags no_tailnet) leaves tsnet out: a much
-// smaller binary, for pairing mode. --tailnet and --exit-node then fail.
+// smaller binary, for the Sideinstall Web relay. --tailnet and --exit-node then fail.
 
 import (
 	"context"

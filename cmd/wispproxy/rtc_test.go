@@ -13,7 +13,7 @@ import (
 
 func TestRTCEntry(t *testing.T) {
 	loopback := netip.MustParseAddr("127.0.0.1")
-	f, err := parse(t, "--pairing", "--rtc", "127.0.0.1:0")
+	f, err := parse(t, "--out", "pair", "--rtc", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -22,7 +22,7 @@ func TestRTCEntry(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer e.close()
-	// --pairing without --rtc-state: this run's own state.
+	// --ice random (the default for the LAN): this run's own state.
 	if !e.ephemeral || e.state == nil || e.port == 0 {
 		t.Errorf("ephemeral %v, port %d", e.ephemeral, e.port)
 	}
@@ -35,7 +35,7 @@ func TestRTCEntry(t *testing.T) {
 	}
 
 	// The port taken: says so.
-	f2, _ := parse(t, "--pairing", "--rtc", at.String())
+	f2, _ := parse(t, "--out", "pair", "--rtc", at.String())
 	if _, err := newRTCEntry(f2); err == nil || !strings.Contains(err.Error(), "in use") {
 		t.Errorf("a taken port: %v", err)
 	}
@@ -72,7 +72,7 @@ func TestRTCEntryUnlisted(t *testing.T) {
 	defaultRoute = func() (netip.Addr, error) { return route, nil }
 	t.Cleanup(func() { hostAddrs, defaultRoute = netif.Addrs, netif.DefaultRouteIPv4 })
 
-	f, _ := parse(t, "--pairing", "--rtc", ":0")
+	f, _ := parse(t, "--out", "pair", "--rtc", ":0")
 	e, err := newRTCEntry(f)
 	if err != nil {
 		t.Fatal(err)

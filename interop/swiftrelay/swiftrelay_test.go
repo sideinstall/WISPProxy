@@ -808,7 +808,7 @@ func acceptAndTalk(t *testing.T, p *page, listener uint32, at netip.Addr, port u
 }
 
 func TestSwiftRelayPairing(t *testing.T) {
-	r := startRelay(t, "--pairing")
+	r := startRelay(t, "--out", "pair")
 	o := parseLink(t, r.link)
 	if !o.pairing {
 		t.Fatal("a pairing relay's link must open #/devices?pair")
@@ -822,7 +822,7 @@ func TestSwiftRelayPairing(t *testing.T) {
 	p.handshake()
 
 	st := p.status()
-	if st["name"] != "wisp-relay-swift" || st["profile"] != "pairing" || st["connections"] != 1.0 {
+	if st["name"] != "wisp-relay-swift" || st["outbound"] != "pair" || st["connections"] != 1.0 {
 		t.Errorf("STATUS %v", st)
 	}
 	if rtc, _ := st["rtc"].(map[string]any); rtc == nil || rtc["port"] != float64(r.port) {
@@ -1037,7 +1037,7 @@ func TestSwiftRelayPairing(t *testing.T) {
 	}
 
 	// A new run of a pairing relay has a new link.
-	r2 := startRelay(t, "--pairing")
+	r2 := startRelay(t, "--out", "pair")
 	if parseLink(t, r2.link).param == o.param {
 		t.Error("two pairing runs printed the same link")
 	}
@@ -1045,7 +1045,7 @@ func TestSwiftRelayPairing(t *testing.T) {
 
 func TestSwiftRelayFull(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "rtc.json")
-	r := startRelay(t, "--full", "--rtc-state", state)
+	r := startRelay(t, "--out", "sign", "--rtc-state", state)
 	o := parseLink(t, r.link)
 	if o.pairing {
 		t.Fatal("a full relay's link must open #/settings")
@@ -1054,7 +1054,7 @@ func TestSwiftRelayFull(t *testing.T) {
 	p := openPage(t, o)
 	p.handshake()
 	st := p.status()
-	if st["profile"] != "full" || st["mode"] != "direct" || st["lan"] != true {
+	if st["outbound"] != "sign" || st["mode"] != "direct" || st["lan"] != true {
 		t.Errorf("STATUS %v", st)
 	}
 	p.arrived(o)
@@ -1219,7 +1219,7 @@ func TestSwiftRelayFull(t *testing.T) {
 	if err := json.Unmarshal(raw, &saved); err != nil || saved["ufrag"] == "" || !strings.Contains(saved["key"], "PRIVATE KEY") || !strings.Contains(saved["cert"], "CERTIFICATE") {
 		t.Errorf("state file: %v", err)
 	}
-	r2 := startRelay(t, "--full", "--rtc-state", state)
+	r2 := startRelay(t, "--out", "sign", "--rtc-state", state)
 	if parseLink(t, r2.link).param != o.param {
 		t.Error("the full relay's link changed across runs with the same --rtc-state")
 	}

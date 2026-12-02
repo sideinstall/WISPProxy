@@ -264,17 +264,17 @@ func TestStatusPacket(t *testing.T) {
 	if err := json.Unmarshal(body, &st); err != nil {
 		t.Fatal(err)
 	}
-	if st.Name != "wispproxy" || st.Version != Version || st.Profile != ProfileFull || st.Mode != "direct" ||
+	if st.Name != "wispproxy" || st.Version != Version || st.Outbound != OutboundCustom || st.Inbound != InboundCustom || st.Mode != "direct" ||
 		st.Connections != 1 || st.Limits.MaxStreams != 256 || st.RTC != nil {
 		t.Errorf("status %s", body)
 	}
-	if !strings.HasPrefix(string(body), `{"name":"wispproxy","version":"0.2.0","profile":"full",`) {
+	if !strings.HasPrefix(string(body), `{"name":"wispproxy","version":"0.3.0","outbound":"custom","inbound":"custom",`) {
 		t.Errorf("status %s", body)
 	}
 
 	// A pairing relay says so.
-	b, _ := json.Marshal(New(Options{Profile: ProfilePairing, RTC: &RTCInfo{Port: 50891}}).Status())
-	if !strings.Contains(string(b), `"profile":"pairing"`) || !strings.Contains(string(b), `"rtc":{"port":50891}`) {
+	b, _ := json.Marshal(New(Options{Outbound: OutboundPair, Inbound: InboundSelf, RTC: &RTCInfo{Port: 50891}}).Status())
+	if !strings.Contains(string(b), `"outbound":"pair","inbound":"self"`) || !strings.Contains(string(b), `"rtc":{"port":50891}`) {
 		t.Errorf("status %s", b)
 	}
 }
@@ -308,7 +308,10 @@ func TestStatusSession(t *testing.T) {
 func TestSessionInfo(t *testing.T) {
 	route := netip.MustParseAddr("192.0.2.10")
 	var routeErr error
-	srv := New(Options{Sockets: SocketHooks{DefaultRoute: func() (netip.Addr, error) { return route, routeErr }}})
+	srv := New(Options{
+		Sockets:   SocketHooks{DefaultRoute: func() (netip.Addr, error) { return route, routeErr }},
+		Loopbacks: []netip.Addr{netip.MustParseAddr("10.7.0.1")},
+	})
 	a := func(s string) netip.Addr {
 		addr, _ := netip.ParseAddr(s) // "": invalid, unknown
 		return addr
@@ -327,6 +330,10 @@ func TestSessionInfo(t *testing.T) {
 		{"::", "192.0.2.30", "192.0.2.10", "192.0.2.30"},
 		{"127.0.0.1", "127.0.0.1", "192.0.2.10", "127.0.0.1"},
 		{"::1", "::1", "192.0.2.10", "::1"},
+		// Through LocalDevVPN's loop: never relay_ip.
+		{"10.7.0.1", "10.7.0.1", "192.0.2.10", "10.7.0.1"},
+		{"::ffff:10.7.0.1", "10.7.0.1", "192.0.2.10", "10.7.0.1"},
+		{"10.7.0.2", "10.7.0.1", "10.7.0.2", "10.7.0.1"},
 		// Unknown: left out.
 		{"", "192.0.2.30", "", "192.0.2.30"},
 		{"192.0.2.20", "", "192.0.2.20", ""},
@@ -343,7 +350,7 @@ func TestSessionInfo(t *testing.T) {
 	for _, r := range []struct {
 		addr netip.Addr
 		err  error
-	}{{netip.Addr{}, errors.New("no route")}, {netip.MustParseAddr("127.0.0.1"), nil}} {
+	}{{netip.Addr{}, errors.New("no route")}, {netip.MustParseAddr("127.0.0.1"), nil}, {netip.MustParseAddr("10.7.0.1"), nil}} {
 		route, routeErr = r.addr, r.err
 		if info := srv.sessionInfo(a("0.0.0.0"), netip.Addr{}); info != nil {
 			t.Errorf("route %v %v: %+v", r.addr, r.err, info)

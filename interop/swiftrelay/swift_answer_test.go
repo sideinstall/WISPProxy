@@ -196,7 +196,7 @@ func localName(t *testing.T, addr netip.Addr) string {
 }
 
 func TestSwiftRelayAnswer(t *testing.T) {
-	r := startRelay(t, "--pairing")
+	r := startRelay(t, "--out", "pair")
 	p, f, line := blockedPage(t, r)
 	from := r.mark()
 
@@ -213,7 +213,7 @@ func TestSwiftRelayAnswer(t *testing.T) {
 	}
 	for _, want := range []string{"Ignored a line from the terminal", "a version of the answer this relay doesn't know",
 		"its ICE credentials aren't well-formed", "its fingerprint isn't", "it has no candidate",
-		"192.0.2.1:9: not a local address, left out", "not an address or a .local name, left out", "Nothing in the answer to knock at"} {
+		"192.0.2.1:9: not an address this relay serves, left out", "not an address or a .local name, left out", "Nothing in the answer to knock at"} {
 		if _, ok := r.waitLine(from, 5*time.Second, func(l string) bool { return strings.Contains(l, want) }); !ok {
 			t.Errorf("no %q in the relay's log", want)
 		}
@@ -248,14 +248,14 @@ func TestSwiftRelayAnswer(t *testing.T) {
 		t.Errorf("forwarder: open %v, %d dropped, %d forwarded", open, dropped, forwarded)
 	}
 	p.handshake()
-	if st := p.status(); st["profile"] != "pairing" {
+	if st := p.status(); st["outbound"] != "pair" {
 		t.Errorf("STATUS %v", st)
 	}
 	p.leave()
 }
 
 func TestSwiftRelayAnswerWrongCertificate(t *testing.T) {
-	r := startRelay(t, "--pairing")
+	r := startRelay(t, "--out", "pair")
 	p, f, line := blockedPage(t, r)
 	// The page's answer with another certificate's fingerprint.
 	parts := strings.SplitN(line, ".", 5)

@@ -19,7 +19,7 @@ func TestNoTailnet(t *testing.T) {
 	if _, err := newTailnetNode(&flags{tailnet: true}); err == nil {
 		t.Error("a tailnet node")
 	}
-	if _, err := parse(t, "--pairing"); err != nil {
+	if _, err := parse(t, "--out", "pair"); err != nil {
 		t.Error(err)
 	}
 }

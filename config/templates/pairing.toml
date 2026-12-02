@@ -1,11 +1,11 @@
-# Allow rules for pairing mode (wispproxy --pairing): a page may pair an
+# Allow rules for pairing only (wispproxy --out pair): a page may pair an
 # iPhone on this host's LAN through the proxy, and nothing else. No
 # allow.tailnet or allow.internet rules: the proxy connects nowhere for the
 # page.
 #
 # Built into wispproxy unless it is built with -tags no_pairing_template,
 # and into relay-config with the cargo feature `template-pairing` (on by
-# default). --pairing uses it on its own; a config file may name it too:
+# default). --out pair uses it on its own; a config file may name it too:
 #
 #   templates = ["pairing"]
 #

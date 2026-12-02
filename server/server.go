@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -24,7 +25,7 @@ import (
 )
 
 // Version is reported by STATUS and /api/status.
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 const (
 	// DefaultBufferPackets is the per-stream buffer advertised in the initial
@@ -81,9 +82,15 @@ type Options struct {
 	Tailnet func() *TailnetInfo
 	// Peers lists hosts for PEERS. Nil reports source "none".
 	Peers PeerSource
-	// Profile is reported by STATUS: ProfilePairing for a relay that only
-	// lets a page pair (--pairing); "" is ProfileFull.
-	Profile string
+	// Outbound and Inbound are reported by STATUS: what the relay does for
+	// pages (OutboundPair, OutboundSign, OutboundFull, OutboundCustom) and
+	// whom it serves (InboundSelf, InboundLAN, InboundCustom). "" reports
+	// custom.
+	Outbound, Inbound string
+	// ListenFrom, if set, must also let a connection in to a page's TCP
+	// listener (or a datagram to its UDP socket), besides the allow.listen
+	// rule's `from`: whom the relay serves (wispproxy --in).
+	ListenFrom func(netip.Addr) bool
 	// Listeners are reported by STATUS, e.g. "http 0.0.0.0:8790".
 	Listeners []string
 	// Dev is reported by STATUS: the --dev preset is in use.
@@ -93,6 +100,9 @@ type Options struct {
 	LAN bool
 	// RTC, if set, is reported by STATUS: the WebRTC entry is on.
 	RTC *RTCInfo
+	// Loopbacks are addresses that lead back to this host, like loopback
+	// (LocalDevVPN's 10.7.0.1): STATUS's relay_ip is never one of them.
+	Loopbacks []netip.Addr
 	// Sockets replaces the socket extension's interface list and multicast
 	// options, for tests. The zero value uses the host's.
 	Sockets SocketHooks
@@ -165,21 +175,34 @@ func (s *Server) vlogf(format string, args ...any) {
 	}
 }
 
-// Profiles in STATUS.
+// What a relay does for pages, and whom it serves, in STATUS.
 const (
-	// ProfileFull is any relay but a pairing one.
-	ProfileFull = "full"
-	// ProfilePairing is a relay that only lets a page pair (--pairing): it
-	// connects nowhere for it.
-	ProfilePairing = "pairing"
+	// OutboundPair lets a page pair, and connects nowhere for it.
+	OutboundPair = "pair"
+	// OutboundSign lets a page pair and install: the device's ports and
+	// Apple's hosts.
+	OutboundSign = "sign"
+	// OutboundFull lets a page dial anything (for debugging).
+	OutboundFull = "full"
+	// OutboundCustom is a config file's rules.
+	OutboundCustom = "custom"
+
+	// InboundSelf serves only this host itself.
+	InboundSelf = "self"
+	// InboundLAN serves local addresses (the LAN, the tailnet, loopback).
+	InboundLAN = "lan"
+	// InboundCustom serves the addresses given.
+	InboundCustom = "custom"
 )
 
 // Status is the body of STATUS and GET /api/status.
 type Status struct {
 	Name    string `json:"name"`
 	Version string `json:"version"`
-	// Profile is ProfilePairing or ProfileFull.
-	Profile string `json:"profile"`
+	// Outbound is what the relay does for pages: pair, sign, full or custom.
+	Outbound string `json:"outbound"`
+	// Inbound is whom it serves: self, lan or custom.
+	Inbound string `json:"inbound"`
 	// Mode is "tailnet" when the relay is a tailnet node and dials what the
 	// tailnet owns through it, "direct" when it dials everything from the
 	// host.
@@ -240,7 +263,8 @@ func (s *Server) Status() Status {
 	st := Status{
 		Name:        "wispproxy",
 		Version:     Version,
-		Profile:     cmp.Or(s.opts.Profile, ProfileFull),
+		Outbound:    cmp.Or(s.opts.Outbound, OutboundCustom),
+		Inbound:     cmp.Or(s.opts.Inbound, InboundCustom),
 		Mode:        mode,
 		Dev:         s.opts.Dev,
 		LAN:         s.opts.LAN,
@@ -273,13 +297,14 @@ func (s *Server) Status() Status {
 }
 
 // sessionInfo is STATUS's session for a session that came in on local from
-// peer; nil when both are unknown.
+// peer; nil when both are unknown. A local address that is unspecified or
+// leads back to this host (loopback, Loopbacks) gives the default route's.
 func (s *Server) sessionInfo(local, peer netip.Addr) *SessionInfo {
 	var info SessionInfo
 	local = local.Unmap().WithZone("")
-	if local.IsValid() && (local.IsUnspecified() || local.IsLoopback()) {
+	if local.IsValid() && (local.IsUnspecified() || s.loops(local)) {
 		local = netip.Addr{}
-		if a, err := s.defaultRoute(); err == nil && !a.IsLoopback() && !a.IsUnspecified() {
+		if a, err := s.defaultRoute(); err == nil && !a.IsUnspecified() && !s.loops(a.Unmap()) {
 			local = a.Unmap().WithZone("")
 		}
 	}
@@ -293,6 +318,12 @@ func (s *Server) sessionInfo(local, peer netip.Addr) *SessionInfo {
 		return nil
 	}
 	return &info
+}
+
+// loops reports whether a leads back to this host: loopback, or one of
+// Loopbacks.
+func (s *Server) loops(a netip.Addr) bool {
+	return a.IsLoopback() || slices.Contains(s.opts.Loopbacks, a)
 }
 
 // cors lets allowed origins read /api/status; nobody else gets CORS headers.

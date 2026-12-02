@@ -93,14 +93,16 @@ Go 版怎麼連到裝置，由三個互相獨立的設定決定。每個目的�
 
 STATUS（和 `/api/status`）多了 `"lan": true|false`；`"exit": {"kind": "local"}` 或 `{"kind": "tailscale", "node": "<名稱>", "online": true|false}`；開 `--rtc` 時還有 `"rtc": {"port": <UDP 埠>}`（不含連結裡的密碼）。`mode` 在 relay 是 tailnet 節點時是 `tailnet`，否則是 `direct`。
 
-本專案的三種用法，加上只用來配對的第四種。不管哪一種，只要 relay 的主機在 iPhone 的 Wi-Fi 上（同一個 L2），網頁就能經 socket 擴充配對（下一節）：
+本專案的三種用法，加上只用來配對的第四種，以及在 iPhone 自己身上的第五種（2026-12-03）。不管哪一種，只要 relay 的主機在 iPhone 的 Wi-Fi 上（同一個 L2），或就是那支 iPhone，網頁就能經 socket 擴充配對（下一節）：
 
 | 用法 | 參數 | Safari 連到哪裡 | 安裝 |
 |---|---|---|---|
 | 只用 tailnet | `--tailnet` | iPhone 開著 Tailscale App，Safari 經它連 `wss://<名稱>.<tailnet>.ts.net/wisp/`（Tailscale 的憑證） | 可以：relay 經 tailnet 連 iPhone |
 | 只用區網 | `--lan` 加 `--rtc :8791`（或一個 Safari 信任的 listener：`--tls-cert/--tls-key`、`--acme`，或反向代理後面的 `--listen`） | WebRTC 入口，用 relay 印出的連結（後面的「WebRTC 入口」） | relay 能直接連到 iPhone（中間沒有 NAT）就可以 |
 | 兩個都用 | `--tailnet --lan` | 跟只用 tailnet 一樣 | 經 tailnet |
-| 只配對 | `--pairing`（或不加任何參數，例如在 Windows 上雙擊） | 它的 WebRTC 入口，只用來配對，網頁自己的連線照舊走上面任一種（或別的 relay） | 不經它：它不替網頁連任何地方 |
+| 協助 | 不加任何參數（例如在 Windows 上雙擊），或用安裝程式，在 iPhone 的 Wi-Fi 上的電腦跑 | 它的 WebRTC 入口，掃它印的 QR code，當網頁的連線 | 可以：relay 連 iPhone 的 Wi-Fi IP |
+| 只配對 | `--out pair` | 它的 WebRTC 入口，只用來配對，網頁自己的連線照舊走上面任一種（或別的 relay） | 不經它：它不替網頁連任何地方 |
+| 在裝置上 | `--in self`（在 iPhone 自己的 iSH 裡，安裝程式在 iSH 上就跑它），加上 LocalDevVPN | 它的 WebRTC 入口，用它印出的連結（一直能用）當網頁的連線 | 可以：relay 連 `10.7.0.1`，LocalDevVPN 把它繞回這支 iPhone |
 
 有 `--tailnet` 的兩種都可以再加 `--exit-node`，讓 Apple 和 anisette 的連線、區網位址改從 exit node 出去。
 
@@ -119,7 +121,7 @@ STATUS（和 `/api/status`）多了 `"lan": true|false`；`"exit": {"kind": "loc
   - 上限：`max_listeners`、`max_udp_sockets`（每條 WebSocket 或 data channel，預設各 8，0 表示不限），也算進 `max_streams`。超過回 `0x49`。
   - 每次拒絕都寫進記錄，寫出是哪個客戶端、為什麼。
 - 生命週期：listener 和 socket 跟著自己的 stream 和整條連線；連線結束就全部關掉。
-- `sideinstall` 範本加了配對要用的規則：IPv4 和 IPv6 的 TCP listener（埠 50890 或讓系統挑），IPv4 的 UDP socket（讓系統挑埠），可以送到 mDNS 群組 `224.0.0.251` 的 5353 埠（只有 IPv4：範本的 UDP socket 只綁 IPv4），以及本機區網位址的 5353 埠（`cidr = "local"`，2026-12-03：直接單播給 iPhone 自己的位址）；`from` 都不寫，只收本機區網的位址。`--dev` 透過範本也有這些規則。`pairing` 範本（2026-12-02）只有這些規則，給配對模式用。
+- `sideinstall` 範本加了配對要用的規則：IPv4 和 IPv6 的 TCP listener（埠 50890 或讓系統挑），IPv4 的 UDP socket（讓系統挑埠），可以送到 mDNS 群組 `224.0.0.251` 的 5353 埠（只有 IPv4：範本的 UDP socket 只綁 IPv4），以及本機區網位址的 5353 埠（`cidr = "local"`，2026-12-03：直接單播給 iPhone 自己的位址）；`from` 都不寫，只收本機區網的位址。`--dev` 透過範本也有這些規則。`pairing` 範本（2026-12-02）只有這些規則，給 `--out pair` 用。
 - 測試經真的 Wisp WebSocket 跑：協商、listener 綁定和兩條連線雙向傳資料、`from` 拒絕、關掉 listener 但保留已接受的 stream、loopback 上的 UDP、目的地被擋、SOCKOPT（網卡清單和多播用注入的假實作，不送真的多播）、INTERFACES（含 WebSocket 和 WebRTC 的 `arrived`）、上限、設定檔錯誤。真的多播和在區網上配一支 iPhone 還要實機測。
 
 ### Go 版的 WebRTC 入口（2026-12-02）
@@ -128,23 +130,23 @@ https 網頁只能連 `wss://`，而且對方的憑證要被信任；區網裡�
 
 - `--rtc <位址>`（UDP，例如 `:8791`）：接 WebRTC data channel 上的 Wisp。每個本機位址一個 UDP socket（2026-12-02 起）：`--rtc` 沒指定位址（或是未指定位址）時，主機所有啟用網卡的每個位址各綁一個（含 loopback；link-local IPv6 帶 zone），都在同一個埠，每 30 秒重看一次，新位址綁上、消失的位址關掉，連結的位址變了就再印一次；指定位址時只綁那一個。這樣回覆從網頁送到的那個位址發出，session 也知道網頁是從哪個位址進來的（INTERFACES 的 `arrived`）。網頁用來源位址（RFC 7983：STUN 是 0–3，DTLS 是 20–63）和網頁的 ufrag 分辨。有 `--tailnet` 而且 `--rtc` 沒指定位址時，tailnet 節點的 IPv4 也在同一個埠上接（經 tsnet）。列不出主機的位址（iSH）或一個都沒有時，改綁 `0.0.0.0` 和 `::`（2026-12-03，見後面的「iSH 和單播的 mDNS 宣告」）。
 - 狀態檔（`--rtc-state`，預設在使用者設定目錄的 `wispproxy/rtc.json`，JSON，權限 0600）存 ICE ufrag（8 個英數字）、ICE 密碼（24 個）和自簽的 ECDSA P-256 憑證，重開後連結照樣能用。`--rtc-rotate` 換一組新的，舊連結就失效。
-- 啟動時印出連結和終端機 QR code（用 tailscale 本來就依賴的 `github.com/skip2/go-qrcode`；終端機支援顏色時，用白底黑碼畫，深色和淺色終端機都掃得到）：`<網站>#/settings?relay=<ip>:<埠>,…&rtc=<ufrag>.<密碼>.<指紋>`。位址是 `lan` 網卡的 IPv4（或 `--rtc` 指定的位址；列不出位址的主機用預設路由的 IPv4），有 `--tailnet` 時節點上線後再印一次，加上 tailnet 的 IPv4；指紋是憑證的 SHA-256，base64url 不補等號（43 個字元）。`--link pair` 改開配對頁：`<網站>#/devices?pair&relay=…&rtc=…`，網頁只拿它來配對，自己的連線照舊（預設 `settings`，`--pairing` 時是 `pair`）。`--site` 改網站；沒給時依序用 `$SIW_SITE`、Windows 上 exe 的 Zone.Identifier 裡的 ReferrerUrl（從哪個網站下載的；直接從 GitHub 下載的不算），最後是 `https://sideinstall.github.io/`，跟原本的配對小幫手一樣。
-- relay 是 ICE-lite，看不到網頁的 answer：只回答 STUN binding request，USERNAME 要是「relay 的 ufrag、冒號、網頁的 ufrag」，MESSAGE-INTEGRITY 用 relay 的密碼驗過（有 FINGERPRINT 也要對），來源位址要在 `--rtc-from` 的 CIDR 裡（預設是上面的「本機區網」位址）；回答帶 XOR-MAPPED-ADDRESS、MESSAGE-INTEGRITY 和 FINGERPRINT。其他的一律不回，並寫進記錄。DTLS 只收通過檢查的位址送來的。
+- 啟動時印出連結和終端機 QR code（用 tailscale 本來就依賴的 `github.com/skip2/go-qrcode`；終端機支援顏色時，用白底黑碼畫，深色和淺色終端機都掃得到）：`<網站>#/settings?relay=<ip>:<埠>,…&rtc=<ufrag>.<密碼>.<指紋>`。位址是 `lan` 網卡的 IPv4（或 `--rtc` 指定的位址；列不出位址的主機用預設路由的 IPv4），有 `--tailnet` 時節點上線後再印一次，加上 tailnet 的 IPv4；指紋是憑證的 SHA-256，base64url 不補等號（43 個字元）。`--link pair` 改開配對頁：`<網站>#/devices?pair&relay=…&rtc=…`，網頁只拿它來配對，自己的連線照舊（預設 `settings`，`--out pair` 時是 `pair`）。`--site` 改網站；沒給時依序用 `$SIW_SITE`、Windows 上 exe 的 Zone.Identifier 裡的 ReferrerUrl（從哪個網站下載的；直接從 GitHub 下載的不算），最後是 `https://sideinstall.github.io/`，跟原本的配對小幫手一樣。
+- relay 是 ICE-lite，看不到網頁的 answer：只回答 STUN binding request，USERNAME 要是「relay 的 ufrag、冒號、網頁的 ufrag」，MESSAGE-INTEGRITY 用 relay 的密碼驗過（有 FINGERPRINT 也要對），來源位址要是 `--in` 讓進來的（預設是上面的「本機區網」位址）；回答帶 XOR-MAPPED-ADDRESS、MESSAGE-INTEGRITY 和 FINGERPRINT。其他的一律不回，並寫進記錄。DTLS 只收通過檢查的位址送來的。
 - DTLS 1.2（relay 當伺服器，要求 extended master secret；瀏覽器提 use_srtp 也照答）、SCTP 和 data channel 都用 pion（`github.com/pion/dtls/v3`、`sctp`、`datachannel`、`stun/v4`），不自己寫。網頁要出示憑證（WebRTC 本來就這樣），平常不檢查：網頁的 answer 和指紋傳不回來，連結裡的密碼才是憑據，連結要當密碼看待；只有貼了網頁的 answer 時才比對（見下面的「answer」）。
 - 網頁開預先協商的 data channel，id 0，有序、可靠，不跑 DCEP。每則訊息是一個 Wisp 封包，雙向最多 262144 位元組；binary（PPID 53）和 string（51）都收，空訊息不理；relay 只送 binary。之後是 Wisp v2，relay 先送 INFO，再來跟 WebSocket 完全一樣的 session：同樣的規則、上限、記錄和 socket 擴充，只是沒有 `Origin` 可以檢查。可以同時連好幾個網頁（最多 32 個）。
 - 網頁第一次通過檢查後 30 秒內要開好 channel；60 秒沒有檢查也沒有 DTLS 就斷掉（瀏覽器每幾秒會做 ICE consent 檢查）。session 結束時 relay 送 SCTP ABORT 和 DTLS close_notify，之後 2 分鐘不再回答那個網頁的檢查，讓瀏覽器知道連線斷了。
-- 測試：用 pion/webrtc 扮演瀏覽器，照 `helper-rtc.ts` 的 `offerSdp` 從連結組出 offer、回答、開 id 0 的 channel，跑完整的 Wisp v2（INFO、CONNECT 到測試規則允許的本機 TCP echo、雙向傳資料）；密碼錯、ufrag 錯、來源不在 `--rtc-from` 的 STUN 都不回。兩個本機位址（Linux 上是 127.0.0.1 和 127.0.0.2，macOS 上是 127.0.0.1 和 ::1）各一個 socket 時，每個位址的檢查都從那個位址回覆，INTERFACES 標出網頁連進來的那張網卡；位址消失就關掉它的 socket。真的 Safari 經 WebRTC 連還要實機測。
+- 測試：用 pion/webrtc 扮演瀏覽器，照 `helper-rtc.ts` 的 `offerSdp` 從連結組出 offer、回答、開 id 0 的 channel，跑完整的 Wisp v2（INFO、CONNECT 到測試規則允許的本機 TCP echo、雙向傳資料）；密碼錯、ufrag 錯、來源不是 `--in` 讓進來的 STUN 都不回。兩個本機位址（Linux 上是 127.0.0.1 和 127.0.0.2，macOS 上是 127.0.0.1 和 ::1）各一個 socket 時，每個位址的檢查都從那個位址回覆，INTERFACES 標出網頁連進來的那張網卡；位址消失就關掉它的 socket。真的 Safari 經 WebRTC 連還要實機測。
 
 ### Go 版的 answer：主機擋掉連入時（2026-12-02）
 
 主機的防火牆擋掉連進來的 UDP（例如 Windows Defender 防火牆的詢問被拒絕）時，網頁的檢查到不了 relay。主機防火牆會放行對送出去的封包的回覆，所以讓 relay 先敲門。完整規格在 [sockets.md](sockets.md) 的「Answer」，網頁端是 Sideinstall Web 的 `lib/relay-rtc.ts`（`answerText`）。
 
 - 網頁連不上幾秒後顯示一行 answer（也有 QR code）：`siw-answer:1.<ufrag>.<密碼>.<指紋>.<host:port>,…`。候選可能是 mDNS 名稱（`<uuid>.local`），IPv6 加方括號。`rtc.ParseAnswer` 先切出前四個以點分隔的欄位，剩下的是候選清單（裡面也有點）；版本不是 1、缺欄位、字元不對、指紋不是 43 個字元的 base64url、候選不是 IP 也不是 `.local` 名稱，都會說明原因。
-- 開 `--rtc` 時（不管是不是配對模式），stdin 是終端機或 pipe 才讀，一次一行：是 answer 就處理，其他的行印一句說明，空行不理；讀到結尾就安靜地停，所以 stdin 是 `/dev/null` 的服務不受影響。在終端機背景執行（`wispproxy … &`）時忽略 SIGTTIN，讀取失敗（EIO）就等回到前景再讀，程式不會被停住。Windows 主控台的貼上用一般的逐行讀取。
-- `.local` 名稱用一次性的 mDNS 查詢解析：從 `lan` 網卡送出 A 和 AAAA 的問題（legacy unicast，加 QU 位元），最多等 2 秒，每個名稱都有位址後再多收 250 毫秒；解析不到的候選寫進記錄後跳過。解析出來的位址跟 IP 候選一樣要通過 `--rtc-from`。
+- 開 `--rtc` 時（不管是不是只開 WebRTC 入口），stdin 是終端機或 pipe 才讀，一次一行：是 answer 就處理，其他的行印一句說明，空行不理；讀到結尾就安靜地停，所以 stdin 是 `/dev/null` 的服務不受影響。在終端機背景執行（`wispproxy … &`）時忽略 SIGTTIN，讀取失敗（EIO）就等回到前景再讀，程式不會被停住。Windows 主控台的貼上用一般的逐行讀取。
+- `.local` 名稱用一次性的 mDNS 查詢解析：從 `lan` 網卡送出 A 和 AAAA 的問題（legacy unicast，加 QU 位元），最多等 2 秒，每個名稱都有位址後再多收 250 毫秒；解析不到的候選寫進記錄後跳過。解析出來的位址跟 IP 候選一樣要是 `--in` 讓進來的。
 - 敲門：從每個位址族相同（範圍也相同：都是 loopback、都是 link-local，或都不是）的 WebRTC socket，對每個候選送 5 個 STUN Binding request，間隔 400 毫秒：USERNAME `<網頁 ufrag>:<relay ufrag>`、PRIORITY、ICE-CONTROLLED（隨機的 64 位元 tie-breaker）、用網頁密碼算的 MESSAGE-INTEGRITY、FINGERPRINT，用 pion/stun 組。網頁回的 Binding response 會被認出來並寫進記錄，不當成錯誤；之後網頁自己的檢查進得來，照原本的方式回答。
 - 網頁的指紋依網頁的 ufrag 記 2 分鐘：從帶著這個 ufrag 的檢查通過的位址來的 DTLS 握手，客戶端憑證的 SHA-256 必須相符（pion/dtls 的 `VerifyPeerCertificate`），不符就斷掉並寫一行記錄。沒貼 answer 的網頁跟以前完全一樣。
-- 配對模式的說明多一行「If the page shows a line starting with siw-answer, paste it here and press Enter.」（stdin 不是終端機或 pipe 時不印）；非配對模式在終端機上記錄一行同樣意思的提示。記錄寫出候選、解析結果、敲門的位址和次數，從不寫密碼。
+- 只開 WebRTC 入口時印的步驟多一行「If the page shows a line starting with siw-answer, paste it here and press Enter.」（stdin 不是終端機或 pipe 時不印）；其他情況在終端機上記錄一行同樣意思的提示。記錄寫出候選、解析結果、敲門的位址和次數，從不寫密碼。
 - 測試：parser（mDNS 名稱、IPv6、錯的版本、垃圾）；用 pion/stun 驗敲門封包（USERNAME、用網頁密碼的 integrity、ICE-CONTROLLED、PRIORITY、FINGERPRINT、間隔）；用注入的 reader 餵 stdin；用注入的 resolver 解析 mDNS（mDNS 回應的解析另有單元測試）；端對端：socket 前面接一個只放行回覆的假防火牆，pion/webrtc 扮的網頁先連不進來，照 `answerText` 從它的 local description 組出 answer（127.0.0.1 候選換成 `<uuid>.local`）交給 relay，敲門之後 channel 打開、跑 Wisp v2；記住的 ufrag 出示別的憑證會被拒絕。真的 Windows 防火牆和 Safari 還要實機測。
 
 ### Go 版的 relay 資訊擴充：PEERS 和 STATUS（2026-12-02）
@@ -152,20 +154,32 @@ https 網頁只能連 `wss://`，而且對方的憑證要被信任；區網裡�
 網頁原本經 HTTP 問的（`/api/peers`、`/api/status`）改在 Wisp 連線裡問，WebSocket 和 WebRTC 都一樣，也只有能用這個 relay 的網頁問得到。完整的規格在 [sockets.md](sockets.md) 的「Relay information」。
 
 - 協商：relay 的 INFO 列出擴充 `0xF1`，內容一個位元組，版本 `1`；客戶端的 INFO 也列出它才能用。沒有協商時，下面兩種請求都不理。
-- PEERS（`0xF5`）和 STATUS（`0xF6`）都在 stream 0：客戶端送空的請求，relay 回 JSON，照請求的順序回答（mDNS 要找 1.5 秒的 PEERS 會擋住後面的 STATUS，但不擋其他 stream）。PEERS 的內容跟原本的 `/api/peers` 一樣；STATUS 跟 `/api/status` 一樣，多一個 `profile`：配對模式是 `pairing`（它不替網頁連任何地方），其他是 `full`。2026-12-03 起 STATUS 還多一個這條連線自己的 `session`（`relay_ip`、`peer_ip`，見後面的「iSH 和單播的 mDNS 宣告」）。
+- PEERS（`0xF5`）和 STATUS（`0xF6`）都在 stream 0：客戶端送空的請求，relay 回 JSON，照請求的順序回答（mDNS 要找 1.5 秒的 PEERS 會擋住後面的 STATUS，但不擋其他 stream）。PEERS 的內容跟原本的 `/api/peers` 一樣；STATUS 跟 `/api/status` 一樣，多 `outbound`（relay 替網頁做什麼：`pair`、`sign`、`full`，用設定檔時是 `custom`）和 `inbound`（服務誰：`self`、`lan`、`custom`），見後面的「Sideinstall Web 用的 relay」。2026-12-03 起 STATUS 還多一個這條連線自己的 `session`（`relay_ip`、`peer_ip`，見後面的「iSH 和單播的 mDNS 宣告」）。
 - `GET /api/peers` 拿掉了（404）：這份清單會透露 relay 後面有哪些裝置，只在連線裡回答。`GET /api/status` 留給人用 curl 看，網頁改用 STATUS。版本改成 0.2.0。
 
-### Go 版的配對模式（2026-12-02）
+### Sideinstall Web 用的 relay：`--out`、`--in`、`--ice`（2026-12-03）
 
-`--pairing`：只讓網頁在區網裡配對 iPhone 的 relay，取代原本的配對小幫手（PairingHelper）。它是一組預設：
+這些改動在 v0.3.0 發行（Go 版的版本改成 0.3.0；Swift relay 有自己的版本，改成 1.1.0）。網頁還沒對外公開，所以舊的 `--pairing`、`--on-device`、`--rtc-from` 直接拿掉，沒有留相容的寫法。
 
-- 只開 WebRTC 入口，UDP 50891（小幫手原本的埠，`--rtc` 可以改）；不開 WebSocket，不進 tailnet。跟 `--config`、`--dev`、`--listen`、`--tls-*`、`--acme*`、`--tailnet` 和它的選項、`--lan` 一起用會直接報錯。
-- 只用內建的 `pairing` 範本：TCP listener 在 `0.0.0.0/0` 和 `::/0`，埠 `0` 和 `50890`，只收本機區網的位址；IPv4 的 UDP socket（讓系統挑埠），可以送到 `224.0.0.251:5353`，以及本機區網位址的 5353 埠（`cidr = "local"`，2026-12-03）；沒有 `allow.tailnet` 和 `allow.internet`，不替網頁連任何地方。
-- STATUS 的 `profile` 是 `pairing`。
-- 連結開配對頁：`<網站>#/devices?pair&relay=<ip>:<埠>,…&rtc=<ufrag>.<密碼>.<指紋>`。
-- 沒給 `--rtc-state` 時，WebRTC 的 ufrag、密碼和憑證每次啟動都重新產生（每次一個新的 QR code，跟小幫手一樣），不存檔。
-- 不加任何參數啟動（在 Windows 上雙擊）就是 `--pairing`；出錯時，stdin 是終端機的話會等使用者按 Enter 才結束，視窗不會一閃就關掉。
-- 給人看的輸出照小幫手的寫法：先說明這是什麼，Windows 上提醒防火牆問的時候允許（私人網路就夠），然後是步驟、QR code（「用 iPhone 的相機掃」）、連結：到 iPhone 的「設定 › 隱私權與安全性 › 開發者模式」點「Pair with …」，再輸入網頁顯示的代碼。
+只開 WebRTC 入口的 relay（沒有 `--listen`、`--tls-cert`、`--acme`、`--tailnet`、`--dev`），UDP 50891（小幫手原本的埠，`--rtc` 可以改），取代原本的配對小幫手（PairingHelper）。不加任何參數啟動（在 Windows 上雙擊）就是它；出錯時，stdin 是終端機的話會等使用者按 Enter 才結束，視窗不會一閃就關掉。它有三個互相獨立的設定（加 * 的是預設值）：
+
+- `--out`，替網頁做什麼（STATUS 的 `outbound`）：
+  - `pair`：只用內建的 `pairing` 範本：TCP listener 在 `0.0.0.0/0` 和 `::/0`，埠 `0` 和 `50890`；IPv4 的 UDP socket（讓系統挑埠），可以送到 `224.0.0.251:5353`，以及本機區網位址的 5353 埠；沒有 `allow.tailnet` 和 `allow.internet`，不替網頁連任何地方。
+  - *`sign`：配對加簽署安裝。內建的 `sideinstall` 範本，加上寫在程式裡、不放進範本的 `allow.tailnet` 規則（範本本身不變，因為 VPS 上的 relay 也用它）：`10.7.0.1/32`（LocalDevVPN 繞回 relay 所在的這台）、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`（區網上的 iPhone），埠 `49152-62077` 和 `62079-65535`（不含 lockdownd），直接從本機連。`--check` 會列出這些規則。
+  - `full`：什麼都能連，任何位址和埠、任何主機名稱（不管解析到哪裡）。除錯用，啟動時會警告。
+  - 用 `--config 檔案` 代替 `--out`：設定檔自己的規則（`custom`）。`--out` 和 `--config` 不能一起用，`--dev` 有自己的規則。
+- `--in`，服務誰（STATUS 的 `inbound`）：誰的 WebRTC 檢查會被回答，以及誰能連進網頁開的 listener、送到網頁的 UDP socket（在規則自己的 `from` 之外再多一道）：
+  - `self`：只有這台自己：loopback、這台的位址（會重讀；在 iSH 這種列不出位址的主機上用預設路由的位址），以及 `10.7.0.1`（LocalDevVPN 把裝置自己的流量從這個位址繞回來）。區網上的主機可以偽造來源是 `10.7.0.1` 的檢查（它還要有連結裡的密碼），但完成不了 ICE 和 DTLS：回覆會進 VPN 通道，回到這台裝置。
+  - *`lan`：本機區網位址（私有位址、link-local、CGNAT 和 tailnet、loopback），以及這台主機自己的網卡所在的網段（每 30 秒重讀；列不出網卡的環境，例如 iSH、Termux，就沒有），所以區網直接發公網 IP 的情況（例如學校的 Wi-Fi）也能用。其他地方的「本機區網」也是這一組：listener 預設的 `from`、`allow.udp` 的 `cidr = "local"`；`sign` 也會連這些網段上裝置的埠。
+  - 用逗號分開的 CIDR，也可以混著上面兩個字（`custom`）。
+- `--ice`，入口的 ICE 帳號密碼和 DTLS 憑證：
+  - `random`：每次啟動都重新產生，上次的連結就不能用了。
+  - `fixed`：產生一次後存在 `--rtc-state`（預設是使用者設定資料夾的 `wispproxy/rtc.json`），重開後連結照樣能用；沒有使用者設定資料夾（沒有 `$HOME`）時改用 `random` 並警告。`--rtc-rotate` 會換新的。不是用裝置資訊算出來的，因為那樣別人也算得出來。
+  - 預設：`--in self` 時是 `fixed`（別人用不了這個連結），有給 `--rtc-state` 時也是；其他是 `random`。
+
+連結：`--in self` 時第一個位址是 `10.7.0.1:<埠>`，後面接一般的位址（列不出位址時用預設路由的），所以只要 LocalDevVPN 連著，換了網路也能用；它只寫在記錄裡，不印 QR code，因為是在同一台裝置上打開。其他情況是一般的位址，在標準輸出印步驟、QR code 和連結（給人看，照小幫手的寫法；Windows 上提醒防火牆問的時候允許）。`--out pair` 時連結開配對頁 `<網站>#/devices?pair&relay=…&rtc=…`（網頁只拿它來配對，自己的連線照舊），其他開設定頁 `<網站>#/settings?relay=…&rtc=…`（網頁把它當成自己的連線）；`--link pair|settings` 可以改。
+
+協助時的步驟：用 iPhone 的相機掃 QR code，網頁把這台電腦當成連線；在網頁的「裝置 › 加入 iPhone › 無線配對 › 直接」配對，到 iPhone 的「設定 › 隱私權與安全性 › 開發者模式」點「與…配對」，輸入網頁顯示的代碼；之後就能安裝。
 
 ### Go 版的 iSH 和單播的 mDNS 宣告（2026-12-03）
 
@@ -179,12 +193,12 @@ https 網頁只能連 `wss://`，而且對方的憑證要被信任；區網裡�
 - `allow.udp` 接受 `cidr = "local"`（就是這個字，前後的空白不算）：跟 `allow.listen` 預設的 `from` 同一組「本機區網」位址（`config.IsLocalAddress`：私有位址、ULA、link-local、CGNAT 和 tailnet、loopback）。這些都是單播位址，所以不涵蓋任何能加入的多播群組。Go 版和 `rust/relay-config`（`UdpRule.cidr` 改成 `Option<Cidr>`，`None` 就是 `local`）都支援。
 - `pairing` 和 `sideinstall` 範本各多一條 `cidr = "local"`、`ports = ["5353"]`，讓宣告可以單播給 iPhone 自己的位址。
 - iSH 沒有 `accept4`：Go 在 linux/386 上用 socketcall(SYS_ACCEPT4) 接 TCP 連線，在 iSH 裡會失敗（ENOSYS，直接呼叫 accept4 也一樣），只有 socketcall(SYS_ACCEPT) 能用。所以 relay 接 TCP 的地方（socket 擴充的 listener、WebSocket 和 HTTP 的 listener）都包一層 `server.WrapListener`：只有 linux/386 會換掉 Accept，第一次遇到 ENOSYS 就永久改用 socketcall(SYS_ACCEPT)（listener 是非阻塞的，等的時候交給 poller），新的 fd 用 `net.FileConn` 包成連線（它會 dup 成非阻塞、close-on-exec，對方位址也是對的，socket 擴充的 `from` 規則靠它），並寫一次記錄；其他平台原封不動。實機上的 iSH 也確認過：`net.Interfaces()` 回「route ip+net: netlinkrib: invalid argument」、對 `192.0.2.1:9` 的 UDP connect 拿得到 iPhone 的 Wi-Fi IPv4、送到自己 Wi-Fi IP 的 5353 埠可以，送到 `224.0.0.251:5353` 和 `255.255.255.255` 是「no route to host」。
-- 發行版多一個 `wispproxy-lite-linux-i386`（32 位元 x86 的 Linux，`GOARCH=386`，跟其他 lite 一樣用 `no_tailnet`），給 iSH 用。`install.sh` 認得 iSH（`uname -r` 的結尾是 `-ish`，或 `uname -m` 是 i386、i486、i586、i686），就下載這個版本；執行前先在背景跑 `cat /dev/location > /dev/null &`，讓 Safari 在前景時 iSH 也繼續跑，結束時用 trap 把它停掉；並提醒一句：iSH 的定位權限要設成「永遠」，問到「區域網路」時要允許。iSH 沒有 curl 時改用 `wget -qO- <網站>/relay.sh | sh`。
+- 發行版多一個 `wispproxy-lite-linux-i386`（32 位元 x86 的 Linux，`GOARCH=386`，跟其他 lite 一樣用 `no_tailnet`），給 iSH 用。`install.sh` 認得 iSH（`uname -r` 的結尾是 `-ish`，或 `uname -m` 是 i386、i486、i586、i686），就下載這個版本；執行前先在背景跑 `cat /dev/location > /dev/null &`，讓 Safari 在前景時 iSH 也繼續跑，結束時用 trap 把它停掉；並提醒一句：iSH 的定位權限要設成「永遠」，問到「區域網路」時要允許。iSH 沒有 curl 時改用 `wget -qO- <網站>/relay.sh | sh`。（後來改成只看架構挑版本，保活也不再自動偵測，改成明確的 `--keepalive ish`，見下面的安裝程式。）
 - 測試：Go 和 Rust 的 `cidr = "local"`（解析、拼錯、`udp_allowed`、不能加入群組）和兩份範本；`sessionInfo` 的各種位址（未指定位址、loopback、IPv4-mapped、帶 zone 的 link-local、沒有預設路由）；WebSocket 和 WebRTC 的 STATUS `session`（用注入的預設路由）；INTERFACES 列不出網卡時回 `[]`、只記一次、連線照舊；`--rtc` 列不出位址時綁 `0.0.0.0` 和 `::`、連結用預設路由，列得出來時換回每個位址一個 socket；`WrapListener` 在一般平台照常接連線，linux/386 另有一個假裝 ENOSYS 的測試（這台 Mac 跑不了 386，只確認編得過）。在真的 iSH 和 iPhone 上單播宣告和整個配對流程還要實機測。
 
 發行版：每個 `v*` tag 由 GitHub Actions（`.github/workflows/release.yml`，在 macOS runner 上跑 `scripts/build.sh`）產生 `wispproxy-linux-x86_64`、`-linux-aarch64`（靜態，CGO 關掉）、`-macos`（用 lipo 合成的 universal）、`-windows-x86_64.exe`，以及不含 tailnet 的 `wispproxy-lite-*`（build tag `no_tailnet`，不含 tsnet，`--tailnet` 和 `--exit-node` 會說「not in this build」；lite 另外多一個給 iSH 的 `wispproxy-lite-linux-i386`），加上 `SHA256SUMS`。tag 必須跟 `wispproxy --version` 一樣。去掉符號後的大小（linux-x86_64）：完整版約 24 MB，lite 約 10 MB。
 
-安裝程式 `install.sh`（放在 repo 根目錄，取代小幫手的 `helper.sh`）：從最新的 release 下載這台機器的 lite 版到 `$TMPDIR`（iSH 下載 `linux-i386`），用 release 的 `SHA256SUMS` 檢查，再用 `--pairing` 加上 `sh -s --` 後面的參數執行。它的 `# published-site` 那一行由發布網站的 `scripts/publish-site.sh` 填上網站的網址（網站上叫 `relay.sh`），`$SIW_SITE` 可以蓋過它。Windows 直接下載 `wispproxy-lite-windows-x86_64.exe` 雙擊。
+安裝程式 `install.sh`（放在 repo 根目錄，取代小幫手的 `helper.sh`）：從最新的 release 下載這台機器的 lite 版到 `$TMPDIR`，用 release 的 `SHA256SUMS` 檢查，再用預設值（協助）加上 `sh -s --` 後面的參數執行。它只依機器的架構挑版本（`i386` 到 `i686` 的 Linux，例如 iPhone 上的 iSH，下載 `linux-i386`），參數原樣傳下去，不把模式綁在平台上。有 `--in self` 時，執行檔放在 `~/.local/bin`，並問一次要不要在打開 shell 時自動啟動（在 `~/.profile` 加一段有標記、帶同樣參數的設定，記錄寫到 `~/.wispproxy.log`，刪掉那段就不再自動啟動），relay 已經在跑時只印出它的連結，並提醒安裝前先連上 LocalDevVPN。保活（2026-12-03）跟 relay 分開，用安裝程式自己的 `--keepalive <方式>` 指定，不傳給 wispproxy：iOS 上能跑 relay 的 App（iSH、a-Shell、Minis、Swift Playgrounds、Scriptable、rootshell）讓自己在 Safari 前景時繼續執行的方法都不一樣，所以由使用者選，不靠偵測。目前有 `ish`（在背景讀 `/dev/location`，relay 結束時停掉；沒有 `/dev/location` 就直接報錯；自動啟動那段也會帶上）和預設的 `none`。網頁的 relay 說明在「對象」選「自己」、平台選 Linux / macOS 時多一排「保活方式」（iSH；無：iPad 上把 App 和 Safari 開成多視窗並排、兩個都在前景，或是在電腦上），選 iSH 時指令改用 `wget -qO-` 並加上 `--keepalive ish`，選無時先試 curl、沒有再用 wget（iPad 上的 iSH 也沒有 curl）。它的 `# published-site` 那一行由發布網站的 `scripts/publish-site.sh` 填上網站的網址（網站上叫 `relay.sh`），`$SIW_SITE` 可以蓋過它。Windows 直接下載 `wispproxy-lite-windows-x86_64.exe` 雙擊；只要配對就下載 `wispproxy-lite-windows-x86_64-pair.exe`。它是同一個程式，不帶參數啟動時，檔名裡的 `-pair` 等於 `--out pair`、`-self` 等於 `--in self`。
 
 ### 通用探測 API（選用）
 
@@ -264,7 +278,7 @@ ports = ["443"]
     - SideStore 官方、跑 Mac 或 Windows 版的 anisette v3 伺服器：`new.ani.sidestore.io`（Mac 版，也是網頁的預設值）和 `win.ani.sidestore.io`（Windows 版，2026-11-30 回 502）。[servers.sidestore.io](https://servers.sidestore.io/servers.json) 裡其他 SideStore 的伺服器（`ani.sidestore.io`、`.app`、`.zip`、`ani.846969.xyz`）跑 Android 版，Apple 現在不給它們的 anisette 開發者權限，所以不放（[code-architecture.md](code-architecture.md) 第 8 節）。改用別台的話，在自己的設定檔加一條。
   - 區網配對（socket 擴充）：TCP listener 在 `0.0.0.0/0` 和 `::/0`，埠 `0` 和 `50890`；UDP socket 在 `0.0.0.0/0`，埠 `0`；UDP 只能送到 `224.0.0.251/32` 和本機區網位址（`cidr = "local"`，單播給 iPhone 自己）的 5353 埠。都不寫 `from`，只收本機區網的位址。
   - M6（來源和更新）要從 GitHub Releases 下載 IPA 時，再決定要不要加進範本。
-- `pairing` 範本（`templates/pairing.toml`，2026-12-02）只有上面區網配對那幾條規則，沒有 `allow.tailnet` 和 `allow.internet`。配對模式（`--pairing`）只用它。
+- `pairing` 範本（`templates/pairing.toml`，2026-12-02）只有上面區網配對那幾條規則，沒有 `allow.tailnet` 和 `allow.internet`。`--out pair` 只用它。
 
 ## 7. 憑證
 
@@ -281,7 +295,7 @@ ports = ["443"]
 |---|---|---|---|
 | VPS、Pi、Mac 的 CLI | 不是問題 | 原生 | 正式版；可以用 systemd 或 launchd 常駐 |
 | 我們自己的 iOS App | 每次任務用 `BGContinuedProcessingTask`（iOS 26 起） | 原生，`--no-default-features`（不含範本） | 不用 Network Extension，所以 5.4 不適用，個人帳號就能上架 |
-| iSH | `cat /dev/location > /dev/null &`（iSH 官方 wiki 的做法，耗電；`install.sh` 會自己跑） | `i586-unknown-linux-musl`；Go 版是 `wispproxy-lite-linux-i386` | iSH 是沒有 JIT 的 32 位元 x86 模擬，WireGuard 加密會很慢。屬於 2.5.2 風險類，只能當備案 |
+| iSH | `cat /dev/location > /dev/null &`（iSH 官方 wiki 的做法，耗電；`install.sh --keepalive ish` 會跑） | `i586-unknown-linux-musl`；Go 版是 `wispproxy-lite-linux-i386` | iSH 是沒有 JIT 的 32 位元 x86 模擬，WireGuard 加密會很慢。屬於 2.5.2 風險類，只能當備案 |
 | rootshell | 未知 | WASM，接 rootshell 的 socket ABI | 2.5.2 風險類，只能當備案 |
 | Pythonista、Juno、a-Shell 的 Python | — | 不行 | 載入不了原生程式碼 |
 
@@ -296,7 +310,7 @@ ports = ["443"]
 
 ## 9. 建議的開發順序
 
-1. **先用 Go 的 tsnet 做原型**：`ListenTLS` 自動處理 ts.net 憑證，`Dial` 直接連 iPhone，加上現成的 Wisp 伺服器。用它驗證模式 B 能跑通，並量直連與 DERP 的速度。這支原型也可以直接當 VPS 和 Pi 的正式版。範本用 `go:embed` 內建，build tag `no_sideinstall_template`、`no_pairing_template` 可以拿掉；`go:embed` 讀不到上層目錄，所以建置前用 `go generate` 把 `templates/` 複製進來。build tag `no_tailnet` 整個拿掉 tsnet，給配對模式用的小執行檔（lite 版）。
+1. **先用 Go 的 tsnet 做原型**：`ListenTLS` 自動處理 ts.net 憑證，`Dial` 直接連 iPhone，加上現成的 Wisp 伺服器。用它驗證模式 B 能跑通，並量直連與 DERP 的速度。這支原型也可以直接當 VPS 和 Pi 的正式版。範本用 `go:embed` 內建，build tag `no_sideinstall_template`、`no_pairing_template` 可以拿掉；`go:embed` 讀不到上層目錄，所以建置前用 `go generate` 把 `templates/` 複製進來。build tag `no_tailnet` 整個拿掉 tsnet，給 Sideinstall Web 用的 relay 的小執行檔（lite 版）。
 2. **再寫 Rust 的可攜版**：sans-IO 核心加各環境的轉接層，給 iOS App、iSH、WASM 環境用。
 
 ## 10. 待驗證

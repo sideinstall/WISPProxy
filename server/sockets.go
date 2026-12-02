@@ -313,6 +313,12 @@ func (s *session) accept(ln *stream, conn net.Conn, plan bindPlan) {
 		conn.Close()
 		return
 	}
+	if from := s.srv.opts.ListenFrom; from != nil && !from(remote.Addr().Unmap()) {
+		s.srv.logf("refused connection from %s to %s (stream %d) of %s: this relay doesn't serve that address (--in)",
+			remote, ln.target, ln.id, s.remote)
+		conn.Close()
+		return
+	}
 	s.mu.Lock()
 	if s.ctx.Err() != nil || ln.isDone() || ln.clientClosed.Load() {
 		s.mu.Unlock()
@@ -521,7 +527,7 @@ func (u *udpSocket) readLoop(fam int) {
 			return
 		}
 		from := src.Addr().Unmap()
-		if !lets(u.rules[fam], from) {
+		if !lets(u.rules[fam], from) || (u.st.sess.srv.opts.ListenFrom != nil && !u.st.sess.srv.opts.ListenFrom(from)) {
 			u.logDropped(from)
 			continue
 		}

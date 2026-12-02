@@ -5,7 +5,7 @@
 #   wispproxy-macos                                      universal (Apple silicon and Intel), on a Mac only (lipo)
 #   wispproxy-windows-x86_64.exe                         Windows 10/11 (ARM ones run it emulated)
 # and the same as wispproxy-lite-*: built with -tags no_tailnet, without
-# tsnet, for pairing mode (install.sh runs it), plus
+# tsnet, for the Sideinstall Web relay (install.sh runs it), plus
 #   wispproxy-lite-linux-i386                            32-bit x86 Linux, for iSH on an iPhone
 # Local paths stay out of the binaries (-trimpath), and symbols are stripped.
 set -eu
@@ -33,6 +33,12 @@ for variant in full lite; do
     build linux 386 "$tags" "$out/$name-linux-i386"
   fi
   build windows amd64 "$tags" "$out/$name-windows-x86_64.exe"
+  if [ "$variant" = lite ]; then
+    # The same program under another name: double-clicked, it pairs only
+    # (main.go's namedDefaults). One file, so SmartScreen's reputation is
+    # shared.
+    cp "$out/$name-windows-x86_64.exe" "$out/$name-windows-x86_64-pair.exe"
+  fi
   if command -v lipo >/dev/null 2>&1; then
     build darwin arm64 "$tags" "$out/$name-macos-arm64"
     build darwin amd64 "$tags" "$out/$name-macos-x86_64"

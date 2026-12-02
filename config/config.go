@@ -36,6 +36,14 @@ type Config struct {
 	UDP []UDPRule
 	// Templates this config pulled in, in order.
 	Templates []string
+	// HostSubnetPorts lets pages dial these ports on this host's own networks
+	// (SetHostSubnets), not loopback: wherever an iPhone on the same LAN is,
+	// public addresses included. Set in code only (wispproxy --out sign).
+	HostSubnetPorts []PortRange
+	// AllowAll lets pages dial anything: every address and port, and every
+	// host name, whatever it resolves to (wispproxy --out full, for
+	// debugging). Set in code only; no config file can.
+	AllowAll bool
 }
 
 // Limits from the [limits] table. 0 means no limit, except for
@@ -705,6 +713,12 @@ func (c *Config) OriginAllowed(origin string) bool {
 
 // TailnetAllowed reports whether the relay may dial this tailnet address.
 func (c *Config) TailnetAllowed(ip netip.Addr, port uint16) bool {
+	if c.AllowAll {
+		return true
+	}
+	if len(c.HostSubnetPorts) > 0 && !ip.IsLoopback() && InHostSubnet(ip) && anyPort(c.HostSubnetPorts, port) {
+		return true
+	}
 	for _, r := range c.Tailnet {
 		if r.Cidr.Contains(ip) && anyPort(r.Ports, port) {
 			return true
@@ -733,6 +747,9 @@ func (c *Config) InternetAllowed(host string, port uint16) bool {
 	host, ok := NormalizeHost(host)
 	if !ok {
 		return false
+	}
+	if c.AllowAll {
+		return true
 	}
 	for _, r := range c.Internet {
 		if !anyPort(r.Ports, port) {
@@ -868,6 +885,12 @@ func (c *Config) Merge(other *Config) {
 func (c *Config) Summary() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "templates: %s\n", listOrNone(c.Templates))
+	if c.AllowAll {
+		fmt.Fprintf(&b, "allow everything: every address and port, every host name (for debugging)\n")
+	}
+	if len(c.HostSubnetPorts) > 0 {
+		fmt.Fprintf(&b, "allow this host's own networks ports %s\n", portList(c.HostSubnetPorts))
+	}
 	fmt.Fprintf(&b, "allowed origins: %s\n", listOrNone(c.AllowedOrigins))
 	fmt.Fprintf(&b, "limits: max_streams=%d max_new_streams_per_second=%d connect_timeout_ms=%d max_listeners=%d max_udp_sockets=%d\n",
 		c.Limits.MaxStreams, c.Limits.MaxNewStreamsPerSecond, c.Limits.ConnectTimeoutMs, c.Limits.MaxListeners, c.Limits.MaxUDPSockets)
@@ -910,7 +933,7 @@ func (c *Config) Summary() string {
 
 // HasRules reports whether any allow rule is set.
 func (c *Config) HasRules() bool {
-	return len(c.Tailnet) > 0 || len(c.Internet) > 0 || len(c.Listen) > 0 || len(c.UDP) > 0
+	return c.AllowAll || len(c.Tailnet) > 0 || len(c.Internet) > 0 || len(c.Listen) > 0 || len(c.UDP) > 0
 }
 
 func listOrNone(items []string) string {

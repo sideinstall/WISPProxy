@@ -73,9 +73,10 @@ const (
 type Options struct {
 	// State is the entry's ufrag, password and certificate.
 	State *State
-	// From lists the addresses whose checks are answered (--rtc-from).
-	// Nil: local addresses (config.IsLocalAddress).
-	From []netip.Prefix
+	// Allow decides whose checks are answered, and which of a pasted
+	// answer's addresses are knocked on (--in). Nil: local addresses
+	// (config.IsLocalAddress).
+	Allow func(netip.Addr) bool
 	// Serve runs a Wisp session over a channel that opened, and returns
 	// when it ends. remote names the page in logs.
 	Serve func(ch *Channel, remote string)
@@ -210,18 +211,12 @@ func addrPort(a net.Addr) netip.AddrPort {
 	return netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 }
 
-// allowed applies --rtc-from.
+// allowed applies --in.
 func (s *Server) allowed(a netip.Addr) bool {
-	if s.opts.From == nil {
+	if s.opts.Allow == nil {
 		return config.IsLocalAddress(a)
 	}
-	a = a.WithZone("")
-	for _, p := range s.opts.From {
-		if p.Contains(a) {
-			return true
-		}
-	}
-	return false
+	return s.opts.Allow(a)
 }
 
 // refused logs a refusal, at most once every logEvery for each kind and
@@ -246,7 +241,7 @@ func (s *Server) handle(sock *socket, from netip.AddrPort, b []byte) {
 	switch {
 	case b[0] < 4:
 		if !s.allowed(from.Addr()) {
-			s.refused(from.Addr(), "not an address --rtc-from allows")
+			s.refused(from.Addr(), "not an address --in allows")
 			return
 		}
 		s.handleSTUN(sock, from, b)

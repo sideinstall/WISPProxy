@@ -140,9 +140,20 @@ func startEntryWith(t *testing.T, from []netip.Prefix, addrs []netip.Addr, hooks
 	if e.state, err = rtc.NewState(); err != nil {
 		t.Fatal(err)
 	}
+	var allow func(netip.Addr) bool
+	if from != nil {
+		allow = func(a netip.Addr) bool {
+			for _, p := range from {
+				if p.Contains(a.WithZone("")) {
+					return true
+				}
+			}
+			return false
+		}
+	}
 	r := rtc.NewServer(rtc.Options{
 		State:   e.state,
-		From:    from,
+		Allow:   allow,
 		Serve:   func(ch *rtc.Channel, remote string) { e.srv.ServeChannel(ch, remote) },
 		Logf:    logf,
 		Verbose: true,
@@ -470,10 +481,10 @@ func TestSTUN(t *testing.T) {
 		t.Error("answered a check without the page's ufrag")
 	}
 
-	// From an address --rtc-from doesn't allow: no answer either.
+	// From an address --in doesn't allow: no answer either.
 	f := startEntry(t, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")})
 	if resp := check(t, f.addr, f.state.Ufrag+":page1", f.state.Pwd); resp != nil {
-		t.Error("answered a check from outside --rtc-from")
+		t.Error("answered a check from outside --in")
 	}
 }
 
