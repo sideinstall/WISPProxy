@@ -56,46 +56,41 @@ func (l *acceptListener) Accept() (net.Conn, error) {
 	return l.acceptPlain()
 }
 
-// acceptPlain accepts one connection with socketcall(SYS_ACCEPT), waiting
-// on the poller while none is pending (the listener is non-blocking).
+// acceptPlain accepts one connection with socketcall(SYS_ACCEPT). A
+// listener's RawConn only offers Control (its Read is always EINVAL), so
+// the waiting is poll(2) inside Control, half a second at a time: a Close
+// waits for it, and the next round sees the listener closed.
 func (l *acceptListener) acceptPlain() (net.Conn, error) {
 	rc, err := l.tcp.SyscallConn()
 	if err != nil {
 		return nil, err
 	}
 	nfd, errno := -1, syscall.Errno(0)
-	err = rc.Read(func(fd uintptr) bool {
-		var sa syscall.RawSockaddrAny // 112 bytes
-		n := uint32(syscall.SizeofSockaddrAny)
-		args := [3]uintptr{fd, uintptr(unsafe.Pointer(&sa)), uintptr(unsafe.Pointer(&n))}
-		for {
-			// The new descriptor isn't close-on-exec yet: no fork meanwhile.
-			syscall.ForkLock.RLock()
-			r, _, e := syscall.Syscall(syscall.SYS_SOCKETCALL, sysAccept, uintptr(unsafe.Pointer(&args)), 0)
-			if e == 0 {
-				syscall.CloseOnExec(int(r))
+	for {
+		err = rc.Control(func(fd uintptr) {
+			nfd, errno = plainAccept(fd)
+			if errno == syscall.EAGAIN {
+				waitReadable(fd, 500)
 			}
-			syscall.ForkLock.RUnlock()
-			runtime.KeepAlive(&sa)
-			runtime.KeepAlive(&n)
-			switch e {
-			case syscall.EINTR, syscall.ECONNABORTED:
-				continue // as Go's own accept does
-			case syscall.EAGAIN:
-				return false // none pending: wait
-			}
-			nfd, errno = int(r), e
-			return true
+		})
+		if err != nil {
+			return nil, err // closed
 		}
-	})
-	if err != nil {
-		return nil, err // closed, or a deadline
+		switch errno {
+		case syscall.EAGAIN, syscall.EINTR, syscall.ECONNABORTED:
+			continue // none pending yet, or gone again (as Go's own accept retries)
+		}
+		break
 	}
 	if errno != 0 {
 		return nil, &net.OpError{Op: "accept", Net: "tcp", Addr: l.Addr(), Err: os.NewSyscallError("accept", errno)}
 	}
 	// FileConn dups the descriptor, non-blocking and close-on-exec, and
-	// reads its addresses; the original is closed.
+	// reads its addresses; the original is closed. It is made blocking
+	// first: iOS hands it over non-blocking, as the listener is (Linux
+	// doesn't), so os.NewFile would put it on the poller, and iSH's epoll
+	// then refuses FileConn's dup of it (EEXIST).
+	syscall.SetNonblock(nfd, false)
 	f := os.NewFile(uintptr(nfd), "accepted")
 	c, err := net.FileConn(f)
 	f.Close()
@@ -103,4 +98,33 @@ func (l *acceptListener) acceptPlain() (net.Conn, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// plainAccept is socketcall(SYS_ACCEPT) on fd. The new descriptor is made
+// close-on-exec before any fork can see it.
+func plainAccept(fd uintptr) (int, syscall.Errno) {
+	var sa syscall.RawSockaddrAny // 112 bytes
+	n := uint32(syscall.SizeofSockaddrAny)
+	args := [3]uintptr{fd, uintptr(unsafe.Pointer(&sa)), uintptr(unsafe.Pointer(&n))}
+	syscall.ForkLock.RLock()
+	r, _, e := syscall.Syscall(syscall.SYS_SOCKETCALL, sysAccept, uintptr(unsafe.Pointer(&args)), 0)
+	if e == 0 {
+		syscall.CloseOnExec(int(r))
+	}
+	syscall.ForkLock.RUnlock()
+	runtime.KeepAlive(&sa)
+	runtime.KeepAlive(&n)
+	return int(r), e
+}
+
+// waitReadable waits up to ms milliseconds for fd to be readable (a
+// connection pending), with poll(2).
+func waitReadable(fd uintptr, ms int) {
+	pfd := struct {
+		fd      int32
+		events  int16
+		revents int16
+	}{fd: int32(fd), events: 0x1} // POLLIN
+	syscall.Syscall(syscall.SYS_POLL, uintptr(unsafe.Pointer(&pfd)), 1, uintptr(ms))
+	runtime.KeepAlive(&pfd)
 }
