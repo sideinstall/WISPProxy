@@ -242,18 +242,20 @@ func TestListener(t *testing.T) {
 	}
 
 	// CLOSE on the listener stops listening; the accepted streams go on.
+	// Wait for the stream count to drop (the socket is closed before it
+	// does) rather than dialing until refused: a dial racing the CLOSE may
+	// be accepted, and its ACCEPT would come before what's expected below.
 	c.send(wisp.MarshalClose(1, wisp.ReasonVoluntary))
 	deadline := time.Now().Add(5 * time.Second)
-	for {
-		conn, err := net.DialTimeout("tcp", addr, time.Second)
-		if err != nil {
-			break
-		}
-		conn.Close()
+	for srv.Status().Streams != 2 {
 		if time.Now().After(deadline) {
-			t.Fatal("still listening after CLOSE")
+			t.Fatalf("%d streams after CLOSE on the listener, want 2", srv.Status().Streams)
 		}
-		time.Sleep(20 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
+	}
+	if conn, err := net.DialTimeout("tcp", addr, time.Second); err == nil {
+		conn.Close()
+		t.Fatal("still listening after CLOSE")
 	}
 	c.send(wisp.MarshalData(accepted[1].Stream, []byte("still here")))
 	if got := readAll(t, conns[1], 10); got != "still here" {
