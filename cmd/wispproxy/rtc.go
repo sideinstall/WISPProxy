@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -26,6 +27,13 @@ import (
 // rescanEvery is how often the WebRTC entry looks at this host's addresses
 // again, to bind a socket to new ones and close those of gone ones.
 const rescanEvery = 30 * time.Second
+
+// hostAddrs lists this host's addresses and defaultRoute finds its
+// default-route IPv4; tests replace them.
+var (
+	hostAddrs    = netif.Addrs
+	defaultRoute = netif.DefaultRouteIPv4
+)
 
 // rtcEntry is the WebRTC entry (--rtc): its sockets, one per local
 // address, its state and the server answering on them.
@@ -58,6 +66,10 @@ type rtcEntry struct {
 	printed   []netip.AddrPort    // the addresses of the link printed last
 	shown     bool                // printed (a link, or that there is none)
 	linked    bool                // a link was printed
+
+	// unlisted: this host's addresses can't be listed (iSH), so the
+	// sockets are on 0.0.0.0 and ::.
+	unlisted bool
 }
 
 func newRTCEntry(f *flags) (*rtcEntry, error) {
@@ -107,14 +119,10 @@ func newRTCEntry(f *flags) (*rtcEntry, error) {
 		Verbose: f.verbose,
 	})
 	e.socks = e.srv.Sockets(e.port)
-	addrs, err := e.localAddrs()
-	if err != nil {
-		e.close()
-		return nil, err
-	}
-	failed := e.socks.Update(addrs)
+	failed := e.socks.Update(e.localAddrs())
 	for _, b := range failed {
-		if rtc.AddrInUse(b) {
+		// [::] is bound only if it can be, beside 0.0.0.0.
+		if rtc.AddrInUse(b) && b.Addr != netip.IPv6Unspecified() {
 			e.close()
 			return nil, fmt.Errorf("UDP port %d is in use on %s: is wispproxy (or the pairing helper) running already? --rtc :<port> picks another port", b.Port, b.Addr)
 		}
@@ -163,16 +171,31 @@ func (e *rtcEntry) loadState(f *flags) error {
 }
 
 // localAddrs are the addresses to have a socket on: --rtc's, or every
-// address of this host's up interfaces.
-func (e *rtcEntry) localAddrs() ([]netip.Addr, error) {
+// address of this host's up interfaces. Where those can't be listed (iSH:
+// no netlink), or there are none, 0.0.0.0 and ::, which the link names by
+// the default route's address.
+func (e *rtcEntry) localAddrs() []netip.Addr {
 	if e.host.IsValid() {
-		return []netip.Addr{e.host}, nil
+		return []netip.Addr{e.host}
 	}
-	addrs, err := netif.Addrs()
-	if err != nil {
-		return nil, fmt.Errorf("listing this host's addresses: %w", err)
+	addrs, err := hostAddrs()
+	if err == nil && len(addrs) == 0 {
+		err = errors.New("none found")
 	}
-	return addrs, nil
+	e.mu.Lock()
+	was := e.unlisted
+	e.unlisted = err != nil
+	e.mu.Unlock()
+	if err == nil {
+		if was {
+			log.Printf("--rtc: this host's addresses can be listed now: a socket on each")
+		}
+		return addrs
+	}
+	if !was {
+		log.Printf("warning: --rtc: can't list this host's addresses (%v): listening on 0.0.0.0 (and [::]) instead, with the default route's address in the link", err)
+	}
+	return []netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified()}
 }
 
 // logFailed logs the addresses that couldn't be bound, each once until it
@@ -258,12 +281,7 @@ func (e *rtcEntry) follow(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		addrs, err := e.localAddrs()
-		if err != nil {
-			log.Printf("warning: --rtc: %v", err)
-			continue
-		}
-		e.logFailed(e.socks.Update(addrs))
+		e.logFailed(e.socks.Update(e.localAddrs()))
 		e.printLink()
 	}
 }
@@ -305,21 +323,28 @@ func (e *rtcEntry) addTailnet(node *tailnetNode) {
 }
 
 // linkAddrs are the link's addresses: --rtc's own, or the IPv4 addresses
-// of the LAN interfaces that have a socket, and the tailnet's.
+// of the LAN interfaces that have a socket (with a socket on 0.0.0.0, the
+// default route's), and the tailnet's.
 func (e *rtcEntry) linkAddrs() []netip.AddrPort {
 	port := uint16(e.port)
 	if e.host.IsValid() {
 		return []netip.AddrPort{netip.AddrPortFrom(e.host, port)}
 	}
 	var out []netip.AddrPort
-	lans, err := netif.LAN()
-	if err != nil {
-		log.Printf("warning: --rtc: listing network interfaces: %v", err)
-	}
-	for _, lan := range lans {
-		for _, a := range lan.IPv4() {
-			if e.socks.Has(a) {
-				out = append(out, netip.AddrPortFrom(a, port))
+	if e.socks.Has(netip.IPv4Unspecified()) {
+		if a, err := defaultRoute(); err == nil {
+			out = append(out, netip.AddrPortFrom(a, port))
+		}
+	} else {
+		lans, err := netif.LAN()
+		if err != nil {
+			log.Printf("warning: --rtc: listing network interfaces: %v", err)
+		}
+		for _, lan := range lans {
+			for _, a := range lan.IPv4() {
+				if e.socks.Has(a) {
+					out = append(out, netip.AddrPortFrom(a, port))
+				}
 			}
 		}
 	}

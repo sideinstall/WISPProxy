@@ -38,9 +38,9 @@ type Multicast interface {
 	WriteTo(b []byte, dst netip.AddrPort, ifi *netif.Interface) error
 }
 
-// SocketHooks replace the parts of the socket extension that touch the
-// host's interfaces and multicast, for tests. The zero value uses the
-// host's own.
+// SocketHooks replace the parts of the socket extension (and of STATUS's
+// session) that touch the host's interfaces and multicast, for tests. The
+// zero value uses the host's own.
 type SocketHooks struct {
 	// Interfaces lists the host's up, non-loopback interfaces, LAN ones
 	// marked (INTERFACES, BOUND, and "*" in SOCKOPT). Nil: netif.List.
@@ -48,6 +48,10 @@ type SocketHooks struct {
 	// Multicast wraps a UDP socket (an IPv6 one if v6). Nil: the socket's
 	// own options.
 	Multicast func(conn *net.UDPConn, v6 bool) Multicast
+	// DefaultRoute is the host's default-route IPv4 address, STATUS's
+	// relay_ip for a session that came in on an unspecified or loopback
+	// address. Nil: netif.DefaultRouteIPv4.
+	DefaultRoute func() (netip.Addr, error)
 }
 
 func (s *Server) interfaces() ([]netif.Interface, error) {
@@ -55,6 +59,13 @@ func (s *Server) interfaces() ([]netif.Interface, error) {
 		return s.opts.Sockets.Interfaces()
 	}
 	return netif.List()
+}
+
+func (s *Server) defaultRoute() (netip.Addr, error) {
+	if s.opts.Sockets.DefaultRoute != nil {
+		return s.opts.Sockets.DefaultRoute()
+	}
+	return netif.DefaultRouteIPv4()
 }
 
 func (s *Server) multicast(conn *net.UDPConn, v6 bool) Multicast {
@@ -82,7 +93,8 @@ func (st *stream) refuse(reason byte, format string, args ...any) (byte, error) 
 
 // handleInterfaces answers an INTERFACES request with the host's
 // interfaces as JSON, the one holding the address the session came in on
-// marked "arrived".
+// marked "arrived". A host that can't list them (iSH) answers [], and the
+// failure is logged once.
 func (s *session) handleInterfaces(p wisp.Packet) {
 	if !s.sockets || p.Stream != 0 {
 		return
@@ -90,7 +102,10 @@ func (s *session) handleInterfaces(p wisp.Packet) {
 	go func() {
 		list, err := s.srv.interfaces()
 		if err != nil {
-			s.srv.logf("INTERFACES from %s: %v", s.remote, err)
+			if !s.srv.interfacesFailed.Swap(true) {
+				s.srv.logf("INTERFACES: can't list this host's interfaces, so the answer is []: %v", err)
+			}
+			list = nil
 		}
 		list = markArrived(list, s.conn.Local())
 		b, err := json.Marshal(list)
@@ -255,6 +270,7 @@ func (st *stream) openListener(c wisp.Connect) {
 		st.end(reason, true)
 		return
 	}
+	ln = WrapListener(ln, srv.logf) // iSH: no accept4
 	st.mu.Lock()
 	select {
 	case <-st.done:

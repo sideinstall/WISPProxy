@@ -9,6 +9,10 @@
 #
 #   curl -fsSL https://sideinstall.github.io/relay.sh | sh
 #   curl -fsSL https://sideinstall.github.io/relay.sh | sh -s -- --rtc :50892
+#   wget -qO- https://sideinstall.github.io/relay.sh | sh   # iSH, without curl
+#
+# In iSH (an x86 Linux App on the iPhone itself) it runs the 32-bit x86
+# build and keeps iSH running in the background while Safari is in front.
 #
 # $WISPPROXY_BASE downloads from elsewhere (a file:// URL of a dist/ folder,
 # to try a local build with curl).
@@ -20,7 +24,13 @@ base="${WISPPROXY_BASE:-$releases}"
 site="${SIW_SITE:-https://sideinstall.github.io/}" # published-site
 os=$(uname -s)
 arch=$(uname -m)
+# iSH: its kernel release ends in -ish; any 32-bit x86 Linux gets the same build.
+ish=
+case "$(uname -r)" in *-ish) ish=1 ;; esac
+case "$arch" in i386 | i486 | i586 | i686) ish=1 ;; esac
+[ -n "$ish" ] && os=Linux arch=i386
 case "$os-$arch" in
+  Linux-i386) file=wispproxy-lite-linux-i386 ;;
   Linux-x86_64 | Linux-amd64) file=wispproxy-lite-linux-x86_64 ;;
   Linux-aarch64 | Linux-arm64) file=wispproxy-lite-linux-aarch64 ;;
   Darwin-*) file=wispproxy-lite-macos ;;
@@ -79,4 +89,15 @@ chmod +x "$bin.part"
 mv "$bin.part" "$bin"
 SIW_SITE="$site"
 export SIW_SITE
-exec "$bin" --pairing "$@"
+if [ -z "$ish" ]; then
+  exec "$bin" --pairing "$@"
+fi
+# iSH stops when Safari comes to the front unless it reads the location.
+echo "iSH: set iSH's Location access to Always (iOS Settings) so it keeps running beside Safari, and allow Local Network when asked." >&2
+cat /dev/location >/dev/null 2>&1 &
+keepalive=$!
+trap 'kill "$keepalive" 2>/dev/null' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+"$bin" --pairing "$@"

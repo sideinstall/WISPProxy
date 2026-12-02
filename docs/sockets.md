@@ -115,6 +115,11 @@ interfaces:
 up, multicast, not loopback or point-to-point, not a tunnel or virtual
 interface by name, with a private IPv4 address. `addrs` carry no zones.
 
+On a host that can't list its interfaces (iSH, an x86 Linux App on iOS,
+has no netlink), the answer is `[]`; the session goes on, and the server
+logs the failure once. STATUS's `session.relay_ip` still names an address
+the page can use there.
+
 `"arrived": true` marks the interface that holds the local address this
 session came in on: the address the page's WebRTC checks were sent to, or
 the local address of the WebSocket's TCP connection. At most one
@@ -170,6 +175,30 @@ Answers come in the order of the requests.
   connects nowhere for it: see "Pairing mode"), `full` otherwise. Fields a
   proxy doesn't have are left out.
 
+  `session` is about the session that asked, not the proxy:
+
+  ```json
+  "session":{"relay_ip":"192.0.2.10","peer_ip":"192.0.2.23"}
+  ```
+
+  Plain IP addresses, without port or zone (IPv4-mapped IPv6 as IPv4).
+  - `relay_ip`: the local address the session came in on: the WebSocket's
+    TCP connection's, or the one the page's WebRTC checks were sent to
+    (the address INTERFACES' `arrived` uses). When that is unspecified
+    (`0.0.0.0`, `::`: a socket on every address) or loopback, the host's
+    default-route IPv4 address instead: the local address of a UDP socket
+    "connected" to `192.0.2.1:9` (nothing is sent).
+  - `peer_ip`: the client's address as the transport sees it: the
+    WebSocket's TCP peer (never `X-Forwarded-For`), or where the page's
+    WebRTC checks come from. A loopback one is reported as it is (a page
+    treats it as unknown).
+
+  Each is left out when unknown (`relay_ip` also when the default route
+  fails or is loopback), and `session` when both are. A page that
+  announces itself by unicast (`allow.udp` `cidr = "local"`, below) sends
+  to its device's own address and needs the proxy's for the records.
+  `/api/status` carries the same for its HTTP connection.
+
 ## Allow rules
 
 The config's `[allow]` gets two more rule kinds. As before, nothing is
@@ -185,6 +214,10 @@ from = ["192.168.0.0/16"]         # who may connect in, or send datagrams in (CI
 [[allow.udp]]                     # where datagrams may go, and which groups may be joined
 cidr = "224.0.0.251/32"
 ports = ["5353"]
+
+[[allow.udp]]
+cidr = "local"                    # the "local" addresses, below
+ports = ["5353"]
 ```
 
 - `address`: binding the unspecified address of a family (`0.0.0.0`, `::`)
@@ -198,7 +231,9 @@ ports = ["5353"]
   "::/0"]` lets anyone in. It is checked against the rules that allowed the
   bind for the peer's address family.
 - `allow.udp` destinations are addresses only (no host names); multicast
-  and unicast alike.
+  and unicast alike. `cidr = "local"` (exactly that word) is the same
+  "local" set as `from`'s default: private, ULA, link-local, CGNAT/tailnet
+  and loopback. Those are unicast, so it covers no group to join.
 - Limits (`[limits]`): `max_listeners` (per WebSocket or data channel,
   default 8) and `max_udp_sockets` (default 8), counted with `max_streams`;
   0 means no limit, as for the others.
@@ -226,11 +261,19 @@ ICE-lite and never sees the page's SDP, as the pairing helper does
   ufrag. With `--tailnet` and no address in `--rtc`, the tailnet node's IPv4
   answers on the same port too, and the link is printed again with it once
   the node is up.
+- Where the addresses can't be listed (iSH: no netlink, no `SIOCGIFCONF`)
+  or none are found, the proxy binds one socket on `0.0.0.0:<port>` instead,
+  and `[::]:<port>` too if that binds, logs it once, and keeps trying to
+  list them every 30 s (when it can, it goes back to a socket per address).
+  The link then carries the default-route IPv4 address (as STATUS's
+  `relay_ip`). Answers leave such a socket from whatever address the
+  system picks.
 - It prints a link and a QR code:
   `<site>#/settings?relay=<ip>:<port>,<ip>:<port>&rtc=<ufrag>.<pwd>.<fingerprint>`
   where the addresses are its `lan` interfaces' IPv4 addresses (and, with
   `--tailnet`, its tailnet IPv4) with the `--rtc` port, or the address
-  `--rtc` names, and the fingerprint is the certificate's SHA-256 in
+  `--rtc` names, or on a host that can't list them its default-route IPv4
+  address, and the fingerprint is the certificate's SHA-256 in
   base64url without padding (43 characters). `--site` sets `<site>` (a
   fragment in it is replaced); without it, `$SIW_SITE`, then on Windows the
   site the exe was downloaded from (its Zone.Identifier's ReferrerUrl, unless
@@ -328,8 +371,12 @@ old pairing helper: `--pairing`. It is a preset:
   WebSocket listener, no tailnet;
 - only the built-in `pairing` template: TCP listeners on `0.0.0.0/0` and
   `::/0`, ports `0` and `50890`, from local addresses; IPv4 UDP sockets on
-  port `0` that may send to `224.0.0.251:5353`; no `allow.tailnet` or
-  `allow.internet`: it connects nowhere for the page;
+  port `0` that may send to `224.0.0.251:5353`, and to port 5353 of local
+  addresses (`cidr = "local"`: an announcement sent straight to the
+  iPhone's own Wi-Fi address, which iOS takes from an address on its
+  subnet within a moment of its own query, for a proxy that can't send
+  multicast, such as one in iSH on the iPhone itself); no `allow.tailnet`
+  or `allow.internet`: it connects nowhere for the page;
 - STATUS `profile` is `pairing`;
 - the link opens the pairing page, not the settings:
   `<site>#/devices?pair&relay=<ip>:<port>,…&rtc=<ufrag>.<pwd>.<fingerprint>`.

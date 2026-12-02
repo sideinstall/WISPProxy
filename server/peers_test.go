@@ -279,6 +279,81 @@ func TestStatusPacket(t *testing.T) {
 	}
 }
 
+// STATUS carries the session's addresses: the WebSocket came in on
+// 127.0.0.1, loopback, so relay_ip is the default route's address.
+func TestStatusSession(t *testing.T) {
+	route := func() (netip.Addr, error) { return netip.MustParseAddr("192.0.2.10"), nil }
+	url, _, _ := socketServer(t, "", SocketHooks{DefaultRoute: route})
+	c, _ := newV2Client(t, url, wisp.RelayInfo())
+	c.send(wisp.MarshalStatus(nil))
+	body := c.expectInfo(wisp.TypeStatus)
+	if !strings.HasSuffix(string(body), `,"session":{"relay_ip":"192.0.2.10","peer_ip":"127.0.0.1"}}`) {
+		t.Errorf("status %s", body)
+	}
+
+	// No default route: relay_ip is left out.
+	url, _, _ = socketServer(t, "", SocketHooks{DefaultRoute: func() (netip.Addr, error) { return netip.Addr{}, errors.New("no route") }})
+	c, _ = newV2Client(t, url, wisp.RelayInfo())
+	c.send(wisp.MarshalStatus(nil))
+	if body := c.expectInfo(wisp.TypeStatus); !strings.HasSuffix(string(body), `,"session":{"peer_ip":"127.0.0.1"}}`) {
+		t.Errorf("status %s", body)
+	}
+
+	// Status alone, not a session's: none.
+	if b, _ := json.Marshal(New(Options{}).Status()); strings.Contains(string(b), "session") {
+		t.Errorf("status %s", b)
+	}
+}
+
+func TestSessionInfo(t *testing.T) {
+	route := netip.MustParseAddr("192.0.2.10")
+	var routeErr error
+	srv := New(Options{Sockets: SocketHooks{DefaultRoute: func() (netip.Addr, error) { return route, routeErr }}})
+	a := func(s string) netip.Addr {
+		addr, _ := netip.ParseAddr(s) // "": invalid, unknown
+		return addr
+	}
+	for _, tc := range []struct {
+		local, peer   string
+		relay, peerIP string
+	}{
+		{"192.0.2.20", "192.0.2.30", "192.0.2.20", "192.0.2.30"},
+		{"::ffff:192.0.2.20", "::ffff:192.0.2.30", "192.0.2.20", "192.0.2.30"},
+		{"fe80::1%en0", "fe80::2%en0", "fe80::1", "fe80::2"},
+		{"2001:db8::1", "2001:db8::2", "2001:db8::1", "2001:db8::2"},
+		{"100.64.0.1", "100.64.0.2", "100.64.0.1", "100.64.0.2"},
+		// Unspecified or loopback: the default route's.
+		{"0.0.0.0", "192.0.2.30", "192.0.2.10", "192.0.2.30"},
+		{"::", "192.0.2.30", "192.0.2.10", "192.0.2.30"},
+		{"127.0.0.1", "127.0.0.1", "192.0.2.10", "127.0.0.1"},
+		{"::1", "::1", "192.0.2.10", "::1"},
+		// Unknown: left out.
+		{"", "192.0.2.30", "", "192.0.2.30"},
+		{"192.0.2.20", "", "192.0.2.20", ""},
+	} {
+		info := srv.sessionInfo(a(tc.local), a(tc.peer))
+		if info == nil || info.RelayIP != tc.relay || info.PeerIP != tc.peerIP {
+			t.Errorf("%q from %q: %+v", tc.local, tc.peer, info)
+		}
+	}
+	if info := srv.sessionInfo(netip.Addr{}, netip.Addr{}); info != nil {
+		t.Errorf("nothing known: %+v", info)
+	}
+	// No default route, or a loopback one: relay_ip is left out.
+	for _, r := range []struct {
+		addr netip.Addr
+		err  error
+	}{{netip.Addr{}, errors.New("no route")}, {netip.MustParseAddr("127.0.0.1"), nil}} {
+		route, routeErr = r.addr, r.err
+		if info := srv.sessionInfo(a("0.0.0.0"), netip.Addr{}); info != nil {
+			t.Errorf("route %v %v: %+v", r.addr, r.err, info)
+		}
+		if info := srv.sessionInfo(a("127.0.0.1"), a("127.0.0.1")); info == nil || info.RelayIP != "" || info.PeerIP != "127.0.0.1" {
+			t.Errorf("route %v %v: %+v", r.addr, r.err, info)
+		}
+	}
+}
+
 // Answers come in the order of the requests, even when a PEERS browse
 // takes a while and the STATUS after it is at hand.
 func TestRelayInfoOrder(t *testing.T) {

@@ -90,8 +90,30 @@ type ListenRule struct {
 // UDPRule lets pages' UDP sockets send datagrams to these addresses and
 // ports, and join the multicast groups among them.
 type UDPRule struct {
-	Cidr  Cidr
+	// Cidr is the destinations; unset when Local.
+	Cidr Cidr
+	// Local: `cidr = "local"`, the local addresses (IsLocalAddress), the
+	// set allow.listen's default `from` lets in.
+	Local bool
 	Ports []PortRange
+}
+
+// UDPLocal is the `cidr` of an allow.udp rule for the local addresses.
+const UDPLocal = "local"
+
+// Covers reports whether addr is one of the rule's destinations.
+func (r UDPRule) Covers(addr netip.Addr) bool {
+	if r.Local {
+		return IsLocalAddress(addr)
+	}
+	return r.Cidr.Contains(addr)
+}
+
+func (r UDPRule) to() string {
+	if r.Local {
+		return "local addresses"
+	}
+	return r.Cidr.String()
 }
 
 // ErrorKind says what was wrong with a config file.
@@ -635,15 +657,17 @@ func (c *Config) addRules(allow rawAllow) error {
 		c.Listen = append(c.Listen, r)
 	}
 	for _, rule := range allow.UDP {
-		cidr, err := ParseCidr(rule.Cidr)
-		if err != nil {
+		r := UDPRule{Local: strings.TrimSpace(rule.Cidr) == UDPLocal}
+		var err error
+		if !r.Local {
+			if r.Cidr, err = ParseCidr(rule.Cidr); err != nil {
+				return err
+			}
+		}
+		if r.Ports, err = parsePorts(rule.Ports, "udp"); err != nil {
 			return err
 		}
-		ports, err := parsePorts(rule.Ports, "udp")
-		if err != nil {
-			return err
-		}
-		c.UDP = append(c.UDP, UDPRule{Cidr: cidr, Ports: ports})
+		c.UDP = append(c.UDP, r)
 	}
 	return nil
 }
@@ -765,10 +789,11 @@ func (r ListenRule) Lets(remote netip.Addr) bool {
 }
 
 // UDPAllowed reports whether a page's UDP socket may send a datagram to
-// addr:port. Only addresses: allow.udp rules have no host names.
+// addr:port. Only addresses (a CIDR, or "local"): allow.udp rules have no
+// host names.
 func (c *Config) UDPAllowed(addr netip.Addr, port uint16) bool {
 	for _, r := range c.UDP {
-		if r.Cidr.Contains(addr) && anyPort(r.Ports, port) {
+		if r.Covers(addr) && anyPort(r.Ports, port) {
 			return true
 		}
 	}
@@ -779,7 +804,7 @@ func (c *Config) UDPAllowed(addr netip.Addr, port uint16) bool {
 // multicast group: some allow.udp rule covers it, on any port.
 func (c *Config) UDPGroupAllowed(group netip.Addr) bool {
 	for _, r := range c.UDP {
-		if r.Cidr.Contains(group) && len(r.Ports) > 0 {
+		if r.Covers(group) && len(r.Ports) > 0 {
 			return true
 		}
 	}
@@ -875,7 +900,7 @@ func (c *Config) Summary() string {
 		fmt.Fprintf(&b, "allow listen %s on %s ports %s from %s\n", strings.Join(protos, ", "), r.Address, portList(r.Ports), from)
 	}
 	for _, r := range c.UDP {
-		fmt.Fprintf(&b, "allow udp to %s ports %s\n", r.Cidr, portList(r.Ports))
+		fmt.Fprintf(&b, "allow udp to %s ports %s\n", r.to(), portList(r.Ports))
 	}
 	if !c.HasRules() {
 		b.WriteString("no allow rules: every destination is blocked\n")

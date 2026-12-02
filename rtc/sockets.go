@@ -73,7 +73,13 @@ func (ss *Sockets) Update(addrs []netip.Addr) []*BindError {
 		if ss.socks[a] != nil {
 			continue
 		}
-		conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: a.AsSlice(), Port: ss.port, Zone: a.Zone()})
+		// udp4 and udp6, so 0.0.0.0 and :: (where the host's addresses
+		// can't be listed) share the port.
+		network := "udp4"
+		if a.Is6() {
+			network = "udp6"
+		}
+		conn, err := net.ListenUDP(network, &net.UDPAddr{IP: a.AsSlice(), Port: ss.port, Zone: a.Zone()})
 		if err != nil {
 			failed = append(failed, &BindError{Addr: a, Port: ss.port, Err: err})
 			continue

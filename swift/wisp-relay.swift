@@ -15,8 +15,9 @@
 // - Pairing only: lets a page pair an iPhone, nothing more (like WISPProxy
 //   --pairing). The page listens for the iPhone here (TCP port 50890, or
 //   one the system picks; connections from local addresses only) and
-//   announces itself through Bonjour, so Settings › Privacy & Security ›
-//   Developer Mode lists "Pair with …". It connects nowhere for the page.
+//   announces itself, by unicast to the iPhone's port 5353 or through
+//   Bonjour, so Settings › Privacy & Security › Developer Mode lists
+//   "Pair with …". It connects nowhere for the page.
 // - Full relay: also the page's Wisp relay (Settings › Connection), on this
 //   LAN only (no Tailscale): TCP to the LAN's private addresses on ports
 //   49152-65535 except 62078 (the iPhone's pairing and tunnel listeners),
@@ -540,6 +541,13 @@ func internetAllowed(_ host: String, _ port: UInt16) -> Bool {
 func lanAllowed(_ ip: IP, _ port: UInt16) -> Bool {
     let address = ip.isV4 ? ip.isPrivate || ip.isCGNAT : ip.isPrivate || ip.isLinkLocal
     return address && port >= 49152 && port != 62078 && (ip.zone.isEmpty || ip.isLinkLocal)
+}
+
+/// Pairing's unicast rule (both profiles): port 5353 of a local address,
+/// loopback aside (mDNS to the iPhone, which takes a response from its
+/// subnet within 2 s of its QU query).
+func unicastAllowed(_ ip: IP, _ port: UInt16) -> Bool {
+    port == 5353 && ip.isLocal && !ip.isLoopback && (ip.zone.isEmpty || ip.isLinkLocal)
 }
 
 /// Pairing's listener rule (both profiles): any address, ports 0 and 50890.
@@ -1495,6 +1503,8 @@ final class RtcPeer: @unchecked Sendable {
 
     /// The local address the page reached us at (INTERFACES' "arrived").
     var localIP: IP? { endpointIP(conn.currentPath?.localEndpoint)?.ip.unzoned }
+    /// The page's address, as its checks come from.
+    var remoteIP: IP? { endpointIP(conn.endpoint)?.ip.unzoned }
 
     func sendMessage(_ m: Bytes) { server?.onSctp(ufrag, sctp.send(m)) }
 
@@ -2072,7 +2082,7 @@ final class WispSession: @unchecked Sendable {
                 peerBrowser.request { [weak self] json in self?.send(wispPacket(Wisp.peers, 0, json)) }
             }
         case Wisp.status:
-            if relayInfo && id == 0 { send(wispPacket(Wisp.status, 0, statusJSON())) }
+            if relayInfo && id == 0 { send(wispPacket(Wisp.status, 0, statusJSON(for: peer))) }
         default:
             break // CONTINUE and INFO from a page mean nothing here, and other types are unknown
         }
@@ -2512,14 +2522,17 @@ func boundAddresses(v4: Bool, v6: Bool) -> [String] {
 
 // MARK: - UDP sockets and Bonjour
 
-/// A UDP socket (socket extension) that sends one thing: mDNS
-/// announcements, which it hands to Bonjour instead of sending them. No
-/// socket is bound and nothing is received, so BOUND carries a pseudo port.
+/// A UDP socket (socket extension) for mDNS only: a datagram to port 5353
+/// of a local address is sent as it is (one flow per destination); an
+/// announcement to 224.0.0.251:5353 is handed to Bonjour instead. No socket
+/// is bound and nothing is received, so BOUND carries a pseudo port.
 final class UdpStream: WispStream, @unchecked Sendable {
     var ifIndex: UInt32 = 0 // kDNSServiceInterfaceIndexAny: every interface Bonjour uses
     var ifName = "every interface"
     var sinceContinue = 0
     var ads: [String: BonjourAd] = [:]
+    var flows: [String: NWConnection] = [:] // unicast, by "address:port"
+    var failedTo = Set<String>() // destinations whose failure was logged
 
     func open(host: String, port: UInt16) {
         if !host.isEmpty {
@@ -2546,19 +2559,60 @@ final class UdpStream: WispStream, @unchecked Sendable {
             return refuse(Reason.invalid, "a datagram to \"\(text)\" port \(port): not an IP address and port")
         }
         let dst = "\(ip.hostText):\(port)"
-        guard ip.unzoned == IP.mdnsGroup && port == 5353 else {
-            return refuse(Reason.blocked, "a datagram to \(dst): only mDNS announcements (224.0.0.251:5353) are allowed")
+        let datagram = Array(p[(3 + n)...])
+        if unicastAllowed(ip, port) {
+            sendUnicast(datagram, to: ip, port: port)
+        } else {
+            guard ip.unzoned == IP.mdnsGroup && port == 5353 else {
+                return refuse(Reason.blocked, "a datagram to \(dst): only mDNS is allowed (224.0.0.251:5353, or port 5353 of a local address)")
+            }
+            guard let services = parseAnnouncement(datagram) else {
+                return refuse(Reason.blocked, "a datagram to \(dst) that isn't an mDNS announcement: this relay hands those to Bonjour and sends nothing else to the group")
+            }
+            for s in services { announce(s) }
+            guard !ended else { return }
         }
-        guard let services = parseAnnouncement(Array(p[(3 + n)...])) else {
-            return refuse(Reason.blocked, "a datagram to \(dst) that isn't an mDNS announcement: this relay hands announcements to Bonjour and sends nothing else")
-        }
-        for s in services { announce(s) }
-        guard !ended else { return }
         sinceContinue += 1
         if sinceContinue >= max(1, Int(wispBuffer) / 2) {
             sinceContinue = 0
             session.send(wispContinue(id, wispBuffer))
         }
+    }
+
+    /// Sends a datagram as it is, on this socket's flow to that address (the
+    /// system picks the source). Replies are never read.
+    func sendUnicast(_ datagram: Bytes, to ip: IP, port: UInt16) {
+        let dst = "\(ip.hostText):\(port)"
+        let conn: NWConnection
+        if let c = flows[dst] {
+            conn = c
+        } else {
+            conn = NWConnection(host: nwHost(ip), port: NWEndpoint.Port(rawValue: port)!, using: .udp)
+            conn.stateUpdateHandler = { [weak self] state in
+                switch state {
+                case .failed(let error): self?.unicastFailed(dst, conn, error, drop: true)
+                case .waiting(let error): self?.unicastFailed(dst, conn, error, drop: false)
+                default: break
+                }
+            }
+            conn.start(queue: queue)
+            flows[dst] = conn
+            if !failedTo.contains(dst) { log("Sending mDNS to \(dst) by unicast for \(session.name).") }
+        }
+        conn.send(content: Data(datagram), completion: .contentProcessed { [weak self] error in
+            if let error { self?.unicastFailed(dst, conn, error, drop: true) }
+        })
+    }
+
+    /// Logged once per destination; the stream stays open. A failed flow is
+    /// dropped, and the next datagram makes a new one.
+    func unicastFailed(_ dst: String, _ conn: NWConnection, _ error: NWError, drop: Bool) {
+        guard !ended else { return }
+        if drop && flows[dst] === conn {
+            flows.removeValue(forKey: dst)
+            conn.cancel()
+        }
+        if failedTo.insert(dst).inserted { log("Couldn't send to \(dst) for \(session.name): \(error).") }
     }
 
     override func onSockopt(_ p: Bytes) {
@@ -2637,7 +2691,13 @@ final class UdpStream: WispStream, @unchecked Sendable {
         let why = session.ended ? "the page disconnected" : clientClosed ? "the page closed its socket" : "its socket closed"
         for ad in ads.values { withdraw(ad, why) }
         ads = [:]
+        // After a moment, so the last datagrams (the page's goodbye) get out.
+        let conns = Array(flows.values)
+        flows = [:]
+        if !conns.isEmpty { queue.asyncAfter(deadline: .now() + 0.5) { for c in conns { c.cancel() } } }
     }
+
+    deinit { for c in flows.values { c.cancel() } }
 }
 
 /// A service in a page's mDNS announcement.
@@ -2986,6 +3046,10 @@ struct InterfaceJSON: Encodable {
 struct StatusJSON: Encodable {
     struct Rtc: Encodable { let port: Int }
     struct Exit: Encodable { let kind: String }
+    struct Session: Encodable {
+        let relay_ip: String?
+        let peer_ip: String?
+    }
     struct Limits: Encodable {
         let max_streams: Int
         let max_new_streams_per_second: Int
@@ -3004,6 +3068,7 @@ struct StatusJSON: Encodable {
     let streams: Int
     let limits: Limits
     let uptime_secs: Int
+    let session: Session?
 }
 
 func encodeJSON<T: Encodable>(_ value: T) -> Bytes {
@@ -3030,9 +3095,13 @@ func interfacesJSON(arrived: IP?) -> Bytes {
 
 let startTime = Date()
 
-func statusJSON() -> Bytes {
+/// STATUS for a page; "session" holds the two ends of its WebRTC flow, the
+/// relay's address it reached and its own, when known.
+func statusJSON(for peer: RtcPeer?) -> Bytes {
     let sessions = rtc?.peers.values.compactMap { $0.session } ?? []
     let full = options.profile == .full
+    let known = { (ip: IP?) in ip.flatMap { $0.isUnspecified ? nil : $0.plain } }
+    let relayIP = known(peer?.localIP), peerIP = known(peer?.remoteIP)
     return encodeJSON(StatusJSON(
         name: "wisp-relay-swift", version: relayVersion, profile: options.profile.rawValue,
         mode: full ? "direct" : nil, lan: full ? true : nil, exit: full ? .init(kind: "local") : nil,
@@ -3040,7 +3109,8 @@ func statusJSON() -> Bytes {
         streams: sessions.reduce(0) { $0 + $1.streams.count },
         limits: .init(max_streams: maxStreams, max_new_streams_per_second: Int(maxNewStreamsPerSecond),
                       connect_timeout_ms: Int(connectTimeout * 1000), max_listeners: maxListeners, max_udp_sockets: maxUdpSockets),
-        uptime_secs: Int(Date().timeIntervalSince(startTime))))
+        uptime_secs: Int(Date().timeIntervalSince(startTime)),
+        session: relayIP == nil && peerIP == nil ? nil : .init(relay_ip: relayIP, peer_ip: peerIP)))
 }
 
 // MARK: - QR code

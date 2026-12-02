@@ -36,12 +36,17 @@ func TestDevPresetHasPairingRules(t *testing.T) {
 	if !cfg.UDPAllowed(netip.MustParseAddr("224.0.0.251"), 5353) {
 		t.Error("no allow.udp rule for the mDNS group")
 	}
+	// And by unicast to a local address: the iPhone's own.
+	if !cfg.UDPAllowed(netip.MustParseAddr("192.168.1.23"), 5353) || cfg.UDPAllowed(netip.MustParseAddr("17.253.144.10"), 5353) {
+		t.Error("allow.udp to local addresses on 5353")
+	}
 	// IPv4 only: the template's UDP sockets bind IPv4.
 	if cfg.UDPAllowed(netip.MustParseAddr("ff02::fb"), 5353) {
 		t.Error("allow.udp covers ff02::fb, which no allowed socket can reach")
 	}
 	summary := cfg.Summary()
-	if !strings.Contains(summary, "allow listen tcp on 0.0.0.0/0 ports 0, 50890 from local addresses") {
+	if !strings.Contains(summary, "allow listen tcp on 0.0.0.0/0 ports 0, 50890 from local addresses") ||
+		!strings.Contains(summary, "allow udp to local addresses ports 5353") {
 		t.Errorf("summary:\n%s", summary)
 	}
 }

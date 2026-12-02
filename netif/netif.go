@@ -1,10 +1,13 @@
 // Package netif lists this host's network interfaces and decides which of
 // them are its LAN: the rule the mDNS browse of PEERS, the socket
 // extension's INTERFACES and `*`, and the WebRTC entry's link all use. It
-// also lists the addresses the WebRTC entry binds a socket to each.
+// also lists the addresses the WebRTC entry binds a socket to each, and
+// finds the default route's IPv4 address, which works where interfaces
+// can't be listed.
 package netif
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"runtime"
@@ -177,6 +180,27 @@ func windowsVirtual(name string) bool {
 		}
 	}
 	return false
+}
+
+// DefaultRouteIPv4 is the IPv4 address this host sends from by default:
+// the local address of a UDP socket "connected" to 192.0.2.1:9, which
+// sends nothing. It works where listing interfaces doesn't (iSH). An error
+// when there is no route, or only a loopback one.
+func DefaultRouteIPv4() (netip.Addr, error) {
+	c, err := net.Dial("udp4", "192.0.2.1:9")
+	if err != nil {
+		return netip.Addr{}, err
+	}
+	defer c.Close()
+	ua, _ := c.LocalAddr().(*net.UDPAddr)
+	if ua == nil {
+		return netip.Addr{}, errors.New("no default route")
+	}
+	a := ua.AddrPort().Addr().Unmap()
+	if !a.Is4() || a.IsUnspecified() || a.IsLoopback() {
+		return netip.Addr{}, errors.New("no default route")
+	}
+	return a, nil
 }
 
 // Addrs lists every address of the host's up interfaces, loopback

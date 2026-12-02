@@ -519,6 +519,11 @@ func TestStatusAPI(t *testing.T) {
 	if st.Name != "wispproxy" || st.Mode != "direct" || st.Limits.MaxStreams != 256 || st.Limits.MaxListeners != 8 || st.RTC != nil {
 		t.Errorf("status %+v", st)
 	}
+	// The HTTP connection's own addresses (relay_ip: this host's default
+	// route, if it has one).
+	if st.Session == nil || st.Session.PeerIP != "127.0.0.1" {
+		t.Errorf("session %+v", st.Session)
+	}
 	// "rtc" only with the WebRTC entry, and only its port.
 	b, _ := json.Marshal(st)
 	if strings.Contains(string(b), `"rtc"`) || strings.Contains(string(b), "pairing") {

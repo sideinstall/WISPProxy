@@ -117,6 +117,9 @@ type Server struct {
 	sessions    atomic.Int64
 	streams     atomic.Int64
 	started     time.Time
+	// interfacesFailed: listing the host's interfaces failed and was
+	// logged, once.
+	interfacesFailed atomic.Bool
 }
 
 // New makes a Server.
@@ -195,6 +198,21 @@ type Status struct {
 	Templates   []string      `json:"templates"`
 	Limits      config.Limits `json:"limits"`
 	UptimeSecs  int64         `json:"uptime_secs"`
+	// Session is the asking session's addresses: STATUS's, or
+	// /api/status's HTTP connection's.
+	Session *SessionInfo `json:"session,omitempty"`
+}
+
+// SessionInfo is STATUS's session: plain IP addresses, without port or
+// zone, each left out when unknown.
+type SessionInfo struct {
+	// RelayIP is the local address the session came in on; when that is
+	// unspecified or loopback, the default route's IPv4.
+	RelayIP string `json:"relay_ip,omitempty"`
+	// PeerIP is the client's address as the transport sees it: the TCP
+	// peer (never X-Forwarded-For), or where the WebRTC page's checks
+	// came from. Loopback as it is.
+	PeerIP string `json:"peer_ip,omitempty"`
 }
 
 // ExitInfo is the exit in STATUS: {"kind":"local"}, or
@@ -254,6 +272,29 @@ func (s *Server) Status() Status {
 	return st
 }
 
+// sessionInfo is STATUS's session for a session that came in on local from
+// peer; nil when both are unknown.
+func (s *Server) sessionInfo(local, peer netip.Addr) *SessionInfo {
+	var info SessionInfo
+	local = local.Unmap().WithZone("")
+	if local.IsValid() && (local.IsUnspecified() || local.IsLoopback()) {
+		local = netip.Addr{}
+		if a, err := s.defaultRoute(); err == nil && !a.IsLoopback() && !a.IsUnspecified() {
+			local = a.Unmap().WithZone("")
+		}
+	}
+	if local.IsValid() {
+		info.RelayIP = local.String()
+	}
+	if peer = peer.Unmap().WithZone(""); peer.IsValid() {
+		info.PeerIP = peer.String()
+	}
+	if info == (SessionInfo{}) {
+		return nil
+	}
+	return &info
+}
+
 // cors lets allowed origins read /api/status; nobody else gets CORS headers.
 func (s *Server) cors(w http.ResponseWriter, r *http.Request) {
 	w.Header().Add("Vary", "Origin")
@@ -276,7 +317,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(s.Status())
+	st := s.Status()
+	st.Session = s.sessionInfo(localAddr(r), remoteAddr(r))
+	_ = json.NewEncoder(w).Encode(st)
 }
 
 func (s *Server) handleWisp(w http.ResponseWriter, r *http.Request) {
@@ -304,13 +347,28 @@ func (s *Server) handleWisp(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ws.SetReadLimit(maxMessage)
-	// The address the page reached us at, for INTERFACES' "arrived".
-	var local netip.Addr
-	if a, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
-		local = addrPort(a).Addr()
-	}
-	sess := newSession(s, wsConn{ws: ws, local: local}, remote, len(offered) > 0)
+	// The addresses of the page's connection, for INTERFACES' "arrived"
+	// and STATUS's session.
+	sess := newSession(s, wsConn{ws: ws, local: localAddr(r), remote: remoteAddr(r)}, remote, len(offered) > 0)
 	sess.run()
+}
+
+// localAddr is the local address of r's connection; invalid if unknown.
+func localAddr(r *http.Request) netip.Addr {
+	if a, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
+		return addrPort(a).Addr()
+	}
+	return netip.Addr{}
+}
+
+// remoteAddr is the peer address of r's connection, never X-Forwarded-For;
+// invalid if unknown.
+func remoteAddr(r *http.Request) netip.Addr {
+	ap, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return netip.Addr{}
+	}
+	return ap.Addr().Unmap()
 }
 
 // ServeChannel runs a Wisp v2 session over ch until it ends, then closes

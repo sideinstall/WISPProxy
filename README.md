@@ -100,6 +100,7 @@ has static builds (no install, no dependencies) and their `SHA256SUMS`:
 | `wispproxy-macos` | macOS, universal (Apple silicon and Intel) |
 | `wispproxy-windows-x86_64.exe` | Windows 10 and 11 (ARM ones run it emulated) |
 | `wispproxy-lite-*` | The same four without the tailnet (built with `-tags no_tailnet`): about 10 MB instead of 24 MB. Everything but `--tailnet` and `--exit-node`, which say "not in this build". Made for [pairing mode](#pairing-mode---pairing) |
+| `wispproxy-lite-linux-i386` | Lite only: 32-bit x86 Linux, for [iSH](https://ish.app) on the iPhone itself |
 
 The builds are unsigned. On Windows, SmartScreen may say "Windows protected
 your PC": More info, then Run anyway. A macOS build downloaded with a browser
@@ -109,14 +110,25 @@ with `curl` isn't).
 ### Pairing mode's installer
 
 [`install.sh`](install.sh) downloads the lite build for this machine (Linux
-x86_64 or aarch64, macOS) from the latest release into `$TMPDIR`, checks it
-against the release's `SHA256SUMS`, and runs it with `--pairing`. Nothing is
-installed. It replaces the pairing helper's `helper.sh`:
+x86_64, aarch64 or i386, macOS) from the latest release into `$TMPDIR`,
+checks it against the release's `SHA256SUMS`, and runs it with `--pairing`.
+Nothing is installed. It replaces the pairing helper's `helper.sh`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sideinstall/WISPProxy/main/install.sh | sh
 curl -fsSL https://raw.githubusercontent.com/sideinstall/WISPProxy/main/install.sh | sh -s -- --rtc :50892
+wget -qO- https://raw.githubusercontent.com/sideinstall/WISPProxy/main/install.sh | sh   # iSH, without curl
 ```
+
+In [iSH](https://ish.app) (its `uname -r` ends in `-ish`; any `i386` to
+`i686` Linux counts too) it runs `wispproxy-lite-linux-i386`, and keeps iSH
+running while Safari is in front with `cat /dev/location > /dev/null &`,
+stopped when wispproxy exits: set iSH's Location access to Always, and
+allow Local Network when iOS asks. iSH lacks a few things wispproxy
+otherwise uses: it can't list interfaces (INTERFACES is empty, and `--rtc`
+binds `0.0.0.0`), it has no `accept4` (the linux/386 build then accepts
+TCP connections with plain `accept`), and multicast doesn't leave it (the
+page sends its mDNS announcement to the iPhone by unicast).
 
 Options after `sh -s --` go to wispproxy, after `--pairing`. A site that
 publishes Sideinstall Web serves a copy as `relay.sh` with its own address
@@ -192,6 +204,10 @@ from = ["192.168.1.0/24"]            # optional: who may connect or send in (def
 [[allow.udp]]                        # socket extension: where datagrams may go, groups to join
 cidr = "224.0.0.251/32"
 ports = ["5353"]
+
+[[allow.udp]]
+cidr = "local"                       # the local addresses (as allow.listen's default `from`)
+ports = ["5353"]
 ```
 
 - **Origins** are `scheme://host[:port]`, compared with the WebSocket's
@@ -211,7 +227,9 @@ ports = ["5353"]
 - A destination no rule covers is refused with "blocked".
 - **`allow.listen`** and **`allow.udp`** rules are the firewall of the
   [socket extension](#socket-extension): what pages may listen on or bind,
-  who may connect or send in, and where their datagrams may go.
+  who may connect or send in, and where their datagrams may go. An
+  `allow.udp` `cidr` of `"local"` means the local addresses: private,
+  link-local, carrier-grade NAT and tailnet, and loopback.
 - **Templates** hold only `description` and allow rules; they can't add
   origins or change limits.
 - Wisp's own UDP streams (connected, type `0x02`) are always refused; pages
@@ -469,7 +487,8 @@ full contract.
   session came in on: the address the page's WebRTC checks went to, or the
   WebSocket's local address. None for a session through the tailnet node or
   a reverse proxy on loopback. A page that announces itself for pairing uses
-  that interface, or every `lan` one when none is marked.
+  that interface, or every `lan` one when none is marked. A host that
+  can't list its interfaces (iSH) answers `[]`, and logs that once.
 - **Rules.** `allow.listen` rules say which local addresses (`address`, a
   CIDR) and ports (`"0"`: the system picks) a page may bind, for which
   `protocols` (`tcp`, `udp`; default both), and `from` where connections and
@@ -477,7 +496,8 @@ full contract.
   carrier-grade NAT and tailnet, and loopback). Binding a family's
   unspecified address needs a rule for its whole space, `0.0.0.0/0` or
   `::/0`. `allow.udp` rules say where datagrams may go, by address (no host
-  names), and which multicast groups a socket may join.
+  names; `cidr = "local"` is the same local set), and which multicast
+  groups a socket may join.
 - **Refusals.** A bind no rule allows is closed as blocked (`0x48`), a
   datagram to a destination no rule allows closes its socket the same way,
   and connections and datagrams from outside `from` are dropped. Each is
@@ -490,7 +510,10 @@ For Sideinstall Web's pairing, the `sideinstall` template (and the
 `pairing` template, which has nothing else) allows a TCP listener on port
 50890 or one the system picks (IPv4 and IPv6) and an IPv4 UDP socket on a
 port the system picks that may send to the mDNS group (`224.0.0.251`, port
-5353), all from local addresses only.
+5353), or to port 5353 of a local address (`cidr = "local"`: the
+announcement sent straight to the iPhone's own Wi-Fi address, for a proxy
+that can't send multicast, such as one in iSH on the iPhone itself), all
+from local addresses only.
 iOS's Settings › Privacy & Security › Developer Mode › "Pair with …" lists
 the hosts announced over mDNS on the iPhone's network and connects to the
 one picked: the page announces itself through the proxy and takes that
@@ -522,6 +545,10 @@ https://sideinstall.github.io/#/settings?relay=192.0.2.10:8791&rtc=<ufrag>.<pass
   the address the page used, and the session knows which one that was
   (INTERFACES' [`arrived`](#socket-extension)). `--rtc 192.0.2.10:8791`
   binds that address alone.
+- **A host that can't list its addresses** (iSH has no netlink), or finds
+  none: one socket on `0.0.0.0:<port>`, and `[::]:<port>` if that binds;
+  the link carries the default route's IPv4 address. It keeps trying to
+  list them every 30 seconds, and binds a socket per address once it can.
 - `relay` lists the IPv4 addresses of the proxy's LAN interfaces (or the
   address `--rtc` names) with the port. With `--tailnet` the tailnet node
   answers on its IPv4 too, and the link is printed again with that address
@@ -578,7 +605,8 @@ the [socket extension](#socket-extension) instead of a protocol of its own.
 Run it on any computer on the iPhone's Wi-Fi (same L2 network, where
 multicast reaches the iPhone): a Linux box or VM with bridged networking, a
 Mac, a Windows PC or WSL1. WSL2 doesn't work: its NAT hides it from the
-LAN.
+LAN. It also runs in [iSH](#pairing-modes-installer) on the iPhone itself,
+where the page announces itself to the iPhone by unicast instead.
 
 ```sh
 wispproxy --pairing
@@ -610,8 +638,9 @@ out), paste it into the window and press Enter
 - only the built-in `pairing` template (`wispproxy --show-template
   pairing`): TCP listeners on `0.0.0.0/0` and `::/0`, ports `0` and `50890`,
   from local addresses; IPv4 UDP sockets on a port the system picks that
-  may send to `224.0.0.251:5353`. No `allow.tailnet` or `allow.internet`
-  rules: it connects nowhere for the page;
+  may send to `224.0.0.251:5353` and to port 5353 of local addresses. No
+  `allow.tailnet` or `allow.internet` rules: it connects nowhere for the
+  page;
 - the link opens the pairing page: `#/devices?pair&relay=…&rtc=…`
   (`--link settings` for the settings instead);
 - the WebRTC state is new on every start, unless `--rtc-state` is given:
@@ -668,7 +697,8 @@ the extension listed in the client's INFO, they are ignored.
    "connections":1,"streams":3,"templates":["sideinstall"],
    "limits":{"max_streams":256,"max_new_streams_per_second":500,"connect_timeout_ms":2000,
              "max_listeners":8,"max_udp_sockets":8},
-   "uptime_secs":42}
+   "uptime_secs":42,
+   "session":{"relay_ip":"192.0.2.10","peer_ip":"192.0.2.23"}}
   ```
 
   - `profile` is `pairing` with [`--pairing`](#pairing-mode---pairing) (the
@@ -684,6 +714,16 @@ the extension listed in the client's INFO, they are ignored.
     `{"kind":"tailscale","node":"home-router","online":true}` with
     `--exit-node`; `online` is false while the exit node can't carry
     connections.
+  - `session` is the asking session's own: `relay_ip`, the local address
+    it came in on (the WebSocket's, or the one the page's WebRTC checks
+    went to; when that is unspecified or loopback, this host's
+    default-route IPv4), and `peer_ip`, the client's address as the
+    transport sees it (the TCP peer, never `X-Forwarded-For`, or where the
+    WebRTC checks come from; loopback as it is). Plain IP addresses; each
+    is left out when unknown, and `session` when both are. A page uses
+    them to send its mDNS announcement by unicast to its own device and to
+    name the proxy in it. `/api/status` has the same for its HTTP
+    connection.
 
 ## HTTP endpoints
 

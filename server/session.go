@@ -36,15 +36,19 @@ type conn interface {
 	Ping(ctx context.Context) error
 	Close()
 	// Local is the local address the client reached the relay at, for
-	// INTERFACES' "arrived"; invalid when unknown.
+	// INTERFACES' "arrived" and STATUS's session; invalid when unknown.
 	Local() netip.Addr
+	// Remote is the client's address as the transport sees it, for
+	// STATUS's session; invalid when unknown.
+	Remote() netip.Addr
 }
 
-// wsConn is a WebSocket; text messages are skipped. local is the TCP
-// connection's local address.
+// wsConn is a WebSocket; text messages are skipped. local and remote are
+// the TCP connection's addresses.
 type wsConn struct {
-	ws    *websocket.Conn
-	local netip.Addr
+	ws     *websocket.Conn
+	local  netip.Addr
+	remote netip.Addr
 }
 
 func (c wsConn) Read(ctx context.Context) ([]byte, error) {
@@ -66,12 +70,15 @@ func (c wsConn) Write(ctx context.Context, msg []byte) error {
 func (c wsConn) Ping(ctx context.Context) error { return c.ws.Ping(ctx) }
 func (c wsConn) Close()                         { _ = c.ws.CloseNow() }
 func (c wsConn) Local() netip.Addr              { return c.local }
+func (c wsConn) Remote() netip.Addr             { return c.remote }
 
 // Channel carries a Wisp session over something other than the WebSocket
 // endpoint, such as a WebRTC data channel: one Wisp packet per message, and
 // always Wisp v2 (ServeChannel). A Channel that also has a
 // LocalAddr() net.Addr method names the local address the client reached
-// the relay at, which INTERFACES marks as "arrived".
+// the relay at, which INTERFACES marks as "arrived"; one with a
+// RemoteAddr() net.Addr method names the client's address. STATUS's
+// session reports both.
 type Channel interface {
 	// ReadMessage returns the next message; an error ends the session.
 	ReadMessage(ctx context.Context) ([]byte, error)
@@ -93,6 +100,15 @@ func (c channelConn) Close()                                      { _ = c.ch.Clo
 func (c channelConn) Local() netip.Addr {
 	if l, ok := c.ch.(interface{ LocalAddr() net.Addr }); ok {
 		if a := l.LocalAddr(); a != nil {
+			return addrPort(a).Addr()
+		}
+	}
+	return netip.Addr{}
+}
+
+func (c channelConn) Remote() netip.Addr {
+	if r, ok := c.ch.(interface{ RemoteAddr() net.Addr }); ok {
+		if a := r.RemoteAddr(); a != nil {
 			return addrPort(a).Addr()
 		}
 	}
@@ -494,7 +510,9 @@ func (s *session) infoLoop() {
 			}
 			body = list
 		case wisp.TypeStatus:
-			body = s.srv.Status()
+			st := s.srv.Status()
+			st.Session = s.srv.sessionInfo(s.conn.Local(), s.conn.Remote())
+			body = st
 		}
 		b, err := json.Marshal(body)
 		if err != nil {

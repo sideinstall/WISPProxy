@@ -5,8 +5,9 @@
 #   wispproxy-macos                                      universal (Apple silicon and Intel), on a Mac only (lipo)
 #   wispproxy-windows-x86_64.exe                         Windows 10/11 (ARM ones run it emulated)
 # and the same as wispproxy-lite-*: built with -tags no_tailnet, without
-# tsnet, for pairing mode (install.sh runs it). Local paths stay out of the
-# binaries (-trimpath), and symbols are stripped.
+# tsnet, for pairing mode (install.sh runs it), plus
+#   wispproxy-lite-linux-i386                            32-bit x86 Linux, for iSH on an iPhone
+# Local paths stay out of the binaries (-trimpath), and symbols are stripped.
 set -eu
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -28,6 +29,9 @@ for variant in full lite; do
   fi
   build linux amd64 "$tags" "$out/$name-linux-x86_64"
   build linux arm64 "$tags" "$out/$name-linux-aarch64"
+  if [ "$variant" = lite ]; then
+    build linux 386 "$tags" "$out/$name-linux-i386"
+  fi
   build windows amd64 "$tags" "$out/$name-windows-x86_64.exe"
   if command -v lipo >/dev/null 2>&1; then
     build darwin arm64 "$tags" "$out/$name-macos-arm64"

@@ -709,6 +709,49 @@ func TestInterfacesPacket(t *testing.T) {
 	}
 }
 
+// A host that can't list its interfaces (iSH) answers [], logs that once,
+// and keeps the session.
+func TestInterfacesUnlisted(t *testing.T) {
+	unlisted := func() ([]netif.Interface, error) {
+		return nil, errors.New("route ip+net: netlinkrib: invalid argument")
+	}
+	var mu sync.Mutex
+	failures := 0
+	logf := testLogf(t)
+	echo := echoServer(t)
+	cfg, err := config.Parse(fmt.Sprintf("[access]\nallowed_origins = [%q]\n[[allow.tailnet]]\ncidr = \"127.0.0.1\"\nports = [\"%d\"]", testOrigin, echo))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(Options{Config: cfg, Sockets: SocketHooks{Interfaces: unlisted}, Logf: func(format string, args ...any) {
+		if strings.Contains(format, "can't list") {
+			mu.Lock()
+			failures++
+			mu.Unlock()
+		}
+		logf(format, args...)
+	}})
+	hs := httptest.NewServer(srv)
+	t.Cleanup(hs.Close)
+	url := "ws" + strings.TrimPrefix(hs.URL, "http") + "/wisp/"
+	for range 2 {
+		c := socketsClient(t, url)
+		for range 2 {
+			c.send(wisp.MarshalInterfaces(nil))
+			if body := c.expectInfo(wisp.TypeInterfaces); string(body) != "[]" {
+				t.Errorf("INTERFACES %s", body)
+			}
+		}
+		c.connect(1, "127.0.0.1", echo)
+		c.expectOpen(1)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if failures != 1 {
+		t.Errorf("logged %d times", failures)
+	}
+}
+
 // INTERFACES marks the interface holding the address the WebSocket came
 // in on: here 127.0.0.1, the test server's.
 func TestInterfacesArrived(t *testing.T) {

@@ -75,7 +75,14 @@ func TestPairingTemplate(t *testing.T) {
 		{"ff02::fb", 5353, false},
 		{"224.0.0.251", 53, false},
 		{"239.255.255.250", 1900, false},
-		{"192.168.1.23", 5353, false},
+		// Unicast announcements to the iPhone's own address: local ones only.
+		{"192.168.1.23", 5353, true},
+		{"10.0.0.9", 5353, true},
+		{"100.101.102.103", 5353, true},
+		{"192.168.1.23", 53, false},
+		{"192.168.1.23", 62078, false},
+		{"17.253.144.10", 5353, false},
+		{"192.0.2.1", 5353, false},
 	} {
 		if got := c.UDPAllowed(ip(tc.addr), tc.port); got != tc.want {
 			t.Errorf("udp %s:%d: %v", tc.addr, tc.port, got)

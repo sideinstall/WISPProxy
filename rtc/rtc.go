@@ -727,6 +727,15 @@ func (c *Channel) LocalAddr() net.Addr {
 	return c.pconn.local
 }
 
+// RemoteAddr is the page's address: where its checks come from, on the
+// path it nominated or used last.
+func (c *Channel) RemoteAddr() net.Addr {
+	if at := c.pconn.path.Load(); at != nil {
+		return net.UDPAddrFromAddrPort(at.addr)
+	}
+	return c.pconn.raddr
+}
+
 // Close ends the channel: an SCTP ABORT and a DTLS close_notify tell the
 // browser at once.
 func (c *Channel) Close() error {

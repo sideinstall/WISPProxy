@@ -43,11 +43,12 @@ can use the relay from the LAN. Share it only with your own devices.
   `pairing` template. TCP listeners on any address, on port 50890 or one
   the system picks (port 0), taking connections from local addresses only
   (private, link-local, carrier-grade NAT, loopback); IPv4 UDP sockets on
-  port 0 that may send only to `224.0.0.251:5353`; every CONNECT is refused
-  with `0x48`. The link opens `#/devices?pair&relay=…&rtc=…`: the page uses
-  it for pairing only, beside its own connection. In the page, pair; when
-  it says so, on the iPhone open Settings › Privacy & Security › Developer
-  Mode › Pair with … and type the code the page shows.
+  port 0 that may send only mDNS: to `224.0.0.251:5353`, or to port 5353
+  of a local address (unicast to the iPhone, below); every CONNECT is
+  refused with `0x48`. The link opens `#/devices?pair&relay=…&rtc=…`: the
+  page uses it for pairing only, beside its own connection. In the page,
+  pair; when it says so, on the iPhone open Settings › Privacy & Security ›
+  Developer Mode › Pair with … and type the code the page shows.
 - **Full relay** (`profile: "full"`): pairing's rules, plus outgoing TCP
   (stream type 1) to
   - private and carrier-grade NAT IPv4, ULA and link-local IPv6
@@ -70,16 +71,24 @@ Swift Playgrounds on an iPad, nor used from a real Safari on a real iPhone.
 
 - **Local Network**: iPadOS asks once; without it no page can connect and
   nothing is announced.
-- **Bonjour and NSBonjourServices**: iPadOS may refuse Bonjour
-  registrations and browses for service types an app doesn't declare in
-  `NSBonjourServices`, and a playground may have no way to declare them.
-  The relay then logs Bonjour error -65570 ("not allowed") and closes the
-  page's UDP socket with `0x03`, so the page says the announcement failed.
-  An App project in Swift Playgrounds can declare the Local Network
-  capability with these Bonjour types (also untested):
+- **Bonjour and NSBonjourServices**: Bonjour is needed only for
+  announcements to `224.0.0.251` (the page's broadcast mode), for PEERS in
+  a full relay, and for resolving `.local` candidates of the page's
+  answer; unicast announcing (below) doesn't use it. iPadOS may refuse
+  Bonjour registrations and browses for service types an app doesn't
+  declare in `NSBonjourServices`, and a playground may have no way to
+  declare them. The relay then logs Bonjour error -65570 ("not allowed")
+  and closes the page's UDP socket with `0x03`, so the page says the
+  announcement failed. An App project in Swift Playgrounds can declare the
+  Local Network capability with these Bonjour types (also untested):
   `_remotepairing-pairable-host._tcp` (announcing for pairing), and for
   PEERS in a full relay `_remotepairing._tcp`,
   `_remotepairing-manual-pairing._tcp` and `_apple-mobdev2._tcp`.
+- **Unicast to an iPhone's port 5353**: untested from an iPad. iOS's
+  mDNSResponder takes an mDNS response sent by plain unicast to the
+  iPhone's own address when it comes from the iPhone's subnet within 2 s
+  of its QU query (the page sends one every second). That needs only Local
+  Network access: no Bonjour, no multicast entitlement.
 - **Foreground**: the relay stops when Swift Playgrounds leaves the
   foreground or the iPad locks.
 - **Camera** (Scan answer): asked for only when you tap the button. A
@@ -137,8 +146,8 @@ as on the iPad. The state is WISPProxy's `rtc.json` format (`ufrag`, `pwd`,
 `key` as PKCS #8 PEM, `cert` as PEM).
 
 It prints the link, a QR code, which profile runs, the steps, and a log of
-pages, refusals and Bonjour registrations (never payload bytes), for
-example:
+pages, refusals, unicast destinations and Bonjour registrations (never
+payload bytes), for example:
 
 ```
 Sideinstall Web relay for iPad (Swift 1.0.0): pairing only
@@ -172,24 +181,39 @@ https://sideinstall.github.io/#/devices?pair&relay=192.0.2.10:50891&rtc=…
   no datagram ever comes from the relay. Multicast TTL and loopback are
   checked (one byte) and ignored. Joining a group is refused with `0x48`
   (`0x41` if it isn't a multicast address): the relay receives nothing.
-- **mDNS announcements go to Bonjour, not to the LAN.** A datagram to
-  `224.0.0.251:5353` that is a DNS response announcing DNS-SD services (the
-  web engine's PTR, SRV, TXT and A records; compressed names are read too)
-  is registered with `DNSServiceRegister`: instance and service type from
-  the records, the port from SRV, TXT as sent. The host name and addresses
-  are the iPad's own; the announcement's SRV target and address records are
-  ignored. A repeat with the same port and TXT changes nothing (the page
-  repeats it every 2 s), a new TXT updates the record, a new port
-  registers again, TTL 0 (the goodbye) withdraws it, and closing the socket
-  or the session withdraws all it registered. The name is never renamed
-  (it is the pairing identity): a conflict, or Bonjour refusing, closes the
-  socket with `0x03`. Anything else to `224.0.0.251:5353` (a query, a
-  response with no SRV) closes the socket with `0x48`, where WISPProxy would
-  send it as it is.
+- **Unicast mDNS is sent as it is**, in both profiles: a datagram to port
+  5353 of a local address (private and carrier-grade NAT IPv4, IPv4
+  link-local, ULA and link-local IPv6, which may carry a zone; never
+  loopback). Each destination gets a Network.framework UDP flow of the
+  socket's own, reused for its later datagrams, from the address and port
+  the system picks (not BOUND's pseudo port); replies are never read. The
+  flows close half a second after the socket or the session does, so a
+  goodbye sent just before the CLOSE gets out. A failed send is logged
+  once per destination and leaves the socket open (the next datagram makes
+  a new flow). IPv6 destinations are sent too, though BOUND lists IPv4
+  only. This is the page's unicast mode: the announcement goes to the
+  iPhone's own address, and iOS takes it from its subnet within 2 s of
+  its QU query. Any other destination but `224.0.0.251:5353` closes the
+  socket with `0x48`.
+- **Announcements to the mDNS group go to Bonjour, not to the LAN.** A
+  datagram to `224.0.0.251:5353` that is a DNS response announcing DNS-SD
+  services (the web engine's PTR, SRV, TXT and A records; compressed names
+  are read too) is registered with `DNSServiceRegister`: instance and
+  service type from the records, the port from SRV, TXT as sent. The host
+  name and addresses are the iPad's own; the announcement's SRV target and
+  address records are ignored. A repeat with the same port and TXT changes
+  nothing (the page repeats it every 2 s), a new TXT updates the record, a
+  new port registers again, TTL 0 (the goodbye) withdraws it, and closing
+  the socket or the session withdraws all it registered. The name is never
+  renamed (it is the pairing identity): a conflict, or Bonjour refusing,
+  closes the socket with `0x03`. Anything else to `224.0.0.251:5353` (a
+  query, a response with no SRV) closes the socket with `0x48`, where
+  WISPProxy would send it as it is.
 - **Multicast interface** picks where the registration is made: an
   interface name, or one of its IPv4 addresses; `*` (and the default) is
   every interface Bonjour uses (`kDNSServiceInterfaceIndexAny`), not each
-  `lan` interface on its own.
+  `lan` interface on its own. Unicast datagrams go where the system routes
+  them.
 - **Full relay rules**: the LAN rule covers every private and carrier-grade
   NAT IPv4 and ULA and link-local IPv6 address, not only the host's own
   subnets as WISPProxy `--dev` does; a link-local destination may carry a
@@ -206,6 +230,12 @@ https://sideinstall.github.io/#/devices?pair&relay=192.0.2.10:50891&rtc=…
 - **STATUS**: `name` `wisp-relay-swift`, `version` `1.0.0`, `profile`,
   `rtc.port`, `connections`, `streams`, `limits`, `uptime_secs`; a full
   relay adds `"mode":"direct"`, `"lan":true`, `"exit":{"kind":"local"}`.
+  Each answer also carries the asking page's `session`:
+  `{"relay_ip":"192.0.2.10","peer_ip":"192.0.2.23"}`, plain addresses (no
+  port, no zone). `relay_ip` is the local address the page's WebRTC checks
+  arrived at (the link address it reached; INTERFACES' `arrived` holds
+  it), `peer_ip` the page's source address on them. A key that isn't known
+  is left out, and `session` too when neither is.
 - **Flow control**: CONTINUE as WISPProxy sends it (buffer 128, a new
   CONTINUE every 64 packets written). A page that sends more than 512 DATA
   packets beyond its credit on a TCP stream gets that stream closed with

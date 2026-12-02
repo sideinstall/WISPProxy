@@ -24,7 +24,9 @@ func TestPairingConfig(t *testing.T) {
 		t.Errorf("config %+v", cfg)
 	}
 	if len(cfg.ListenRules(config.ProtoTCP, netip.MustParseAddr("0.0.0.0"), 50890)) == 0 ||
-		!cfg.UDPAllowed(netip.MustParseAddr("224.0.0.251"), 5353) {
+		!cfg.UDPAllowed(netip.MustParseAddr("224.0.0.251"), 5353) ||
+		!cfg.UDPAllowed(netip.MustParseAddr("192.168.1.23"), 5353) ||
+		cfg.UDPAllowed(netip.MustParseAddr("17.253.144.10"), 5353) {
 		t.Errorf("summary:\n%s", cfg.Summary())
 	}
 }

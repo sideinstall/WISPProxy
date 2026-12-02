@@ -39,3 +39,10 @@ ports = ["0"]
 [[allow.udp]]
 cidr = "224.0.0.251/32"
 ports = ["5353"]
+
+# The same announcements sent to the iPhone's own address instead, for a
+# relay that can't send multicast (one in iSH on the iPhone itself): iOS
+# takes them from an address on its subnet. Local addresses only.
+[[allow.udp]]
+cidr = "local"
+ports = ["5353"]

@@ -150,3 +150,13 @@ func TestListsThisHostsAddresses(t *testing.T) {
 		t.Errorf("127.0.0.1 not among %v", addrs)
 	}
 }
+
+func TestDefaultRouteIPv4(t *testing.T) {
+	a, err := DefaultRouteIPv4()
+	if err != nil {
+		t.Skipf("no default route here: %v", err)
+	}
+	if !a.Is4() || a.IsUnspecified() || a.IsLoopback() || a.Zone() != "" {
+		t.Errorf("default route %v", a)
+	}
+}

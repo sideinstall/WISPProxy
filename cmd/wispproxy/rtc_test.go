@@ -1,10 +1,14 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/sideinstall/WISPProxy/netif"
 )
 
 func TestRTCEntry(t *testing.T) {
@@ -54,5 +58,56 @@ func TestRTCEntry(t *testing.T) {
 		if !a.Addr().Is4() || a.Port() != uint16(every.port) || !every.socks.Has(a.Addr()) {
 			t.Errorf("link address %v", a)
 		}
+	}
+}
+
+// A host whose addresses can't be listed (iSH): a socket on 0.0.0.0 (and
+// [::] if it binds) and the default route's address in the link, until
+// they can be listed.
+func TestRTCEntryUnlisted(t *testing.T) {
+	route := netip.MustParseAddr("192.0.2.10")
+	var listed []netip.Addr
+	listErr := errors.New("route ip+net: netlinkrib: invalid argument")
+	hostAddrs = func() ([]netip.Addr, error) { return listed, listErr }
+	defaultRoute = func() (netip.Addr, error) { return route, nil }
+	t.Cleanup(func() { hostAddrs, defaultRoute = netif.Addrs, netif.DefaultRouteIPv4 })
+
+	f, _ := parse(t, "--pairing", "--rtc", ":0")
+	e, err := newRTCEntry(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.close()
+	any4 := netip.IPv4Unspecified()
+	if !e.socks.Has(any4) || e.port == 0 || e.socks.Port() != e.port {
+		t.Errorf("sockets on %v, port %d", e.socks.Addrs(), e.port)
+	}
+	t.Logf("sockets on %v", e.socks.Addrs()) // :: too, where IPv6 works
+	want := []netip.AddrPort{netip.AddrPortFrom(route, uint16(e.port))}
+	if got := e.linkAddrs(); !slices.Equal(got, want) {
+		t.Errorf("link addresses %v", got)
+	}
+
+	// Listed: a socket on each address instead, on the same port.
+	loopback := netip.MustParseAddr("127.0.0.1")
+	listed, listErr = []netip.Addr{loopback}, nil
+	if failed := e.socks.Update(e.localAddrs()); len(failed) > 0 {
+		t.Fatal(failed[0])
+	}
+	if got := e.socks.Addrs(); !slices.Equal(got, []netip.Addr{loopback}) || e.socks.Port() != e.port {
+		t.Errorf("sockets on %v, port %d", got, e.socks.Port())
+	}
+	// None listed: 0.0.0.0 again.
+	listed = nil
+	if failed := e.socks.Update(e.localAddrs()); len(failed) > 0 && failed[0].Addr.Is4() {
+		t.Fatal(failed[0])
+	}
+	if !e.socks.Has(any4) || e.socks.Has(loopback) {
+		t.Errorf("sockets on %v", e.socks.Addrs())
+	}
+	// No default route: no link.
+	defaultRoute = func() (netip.Addr, error) { return netip.Addr{}, errors.New("no route") }
+	if got := e.linkAddrs(); len(got) != 0 {
+		t.Errorf("link addresses %v", got)
 	}
 }

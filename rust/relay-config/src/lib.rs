@@ -102,8 +102,23 @@ impl ListenRule {
 /// Where pages' UDP sockets may send, and which multicast groups they may join.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UdpRule {
-    pub cidr: Cidr,
+    /// The destinations; `None`: `cidr = "local"`, the local addresses
+    /// ([`is_local_address`]), the set allow.listen's default `from` lets in.
+    pub cidr: Option<Cidr>,
     pub ports: Vec<PortRange>,
+}
+
+/// The `cidr` of an allow.udp rule for the local addresses.
+pub const UDP_LOCAL: &str = "local";
+
+impl UdpRule {
+    /// Whether `ip` is one of the rule's destinations.
+    pub fn covers(&self, ip: IpAddr) -> bool {
+        match &self.cidr {
+            None => is_local_address(ip),
+            Some(c) => c.contains(ip),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,7 +322,11 @@ impl Config {
             self.listen.push(ListenRule { tcp, udp, address, ports, from });
         }
         for rule in allow.udp {
-            self.udp.push(UdpRule { cidr: Cidr::parse(&rule.cidr)?, ports: parse_ports(&rule.ports, "udp")? });
+            let cidr = match rule.cidr.trim() {
+                UDP_LOCAL => None,
+                _ => Some(Cidr::parse(&rule.cidr)?),
+            };
+            self.udp.push(UdpRule { cidr, ports: parse_ports(&rule.ports, "udp")? });
         }
         Ok(())
     }
@@ -354,15 +373,17 @@ impl Config {
             .collect()
     }
 
-    /// Whether a page's UDP socket may send a datagram to this address and port.
+    /// Whether a page's UDP socket may send a datagram to this address and
+    /// port. Only addresses (a CIDR, or "local"): allow.udp rules have no host
+    /// names.
     pub fn udp_allowed(&self, ip: IpAddr, port: u16) -> bool {
-        self.udp.iter().any(|r| r.cidr.contains(ip) && r.ports.iter().any(|p| p.contains(port)))
+        self.udp.iter().any(|r| r.covers(ip) && r.ports.iter().any(|p| p.contains(port)))
     }
 
     /// Whether a page's UDP socket may join this multicast group: some
     /// allow.udp rule covers it, on any port.
     pub fn udp_group_allowed(&self, group: IpAddr) -> bool {
-        self.udp.iter().any(|r| r.cidr.contains(group) && !r.ports.is_empty())
+        self.udp.iter().any(|r| r.covers(group) && !r.ports.is_empty())
     }
 
     /// Whether the relay may dial this internet host name. IP literals are
@@ -496,6 +517,11 @@ mod tests {
             ("[[allow.udp]]\ncidr = \"224.0.0.251\"\nports = [\"0\"]", "ports"),
             ("[[allow.udp]]\ncidr = \"224.0.0.251\"\nports = []", "empty"),
             ("[[allow.udp]]\ncidr = \"224.0.0.251\"", "syntax"),
+            ("[[allow.udp]]\ncidr = \"mdns.local\"\nports = [\"5353\"]", "cidr"),
+            ("[[allow.udp]]\ncidr = \"Local\"\nports = [\"5353\"]", "cidr"),
+            ("[[allow.udp]]\ncidr = \"local/8\"\nports = [\"5353\"]", "cidr"),
+            ("[[allow.udp]]\ncidr = \"local\"\nports = []", "empty"),
+            ("[[allow.tailnet]]\ncidr = \"local\"\nports = [\"5353\"]", "cidr"),
             ("[limits]\nmax_listeners = -1", "syntax"),
         ];
         for (text, kind) in cases {
@@ -571,6 +597,35 @@ mod tests {
     }
 
     #[test]
+    fn udp_local() {
+        let config = Config::from_toml("[[allow.udp]]\ncidr = \" local \"\nports = [\"5353\"]").unwrap();
+        assert_eq!(config.udp.len(), 1);
+        assert_eq!(config.udp[0].cidr, None);
+        for (addr, port, want) in [
+            ("192.168.1.23", 5353, true),
+            ("10.0.0.9", 5353, true),
+            ("172.16.0.9", 5353, true),
+            ("100.101.102.103", 5353, true),
+            ("169.254.3.4", 5353, true),
+            ("127.0.0.1", 5353, true),
+            ("::ffff:192.168.1.23", 5353, true),
+            ("fd7a:115c:a1e0::1", 5353, true),
+            ("fe80::1", 5353, true),
+            ("192.168.1.23", 53, false),
+            ("192.0.2.1", 5353, false),
+            ("17.253.144.10", 5353, false),
+            ("2001:db8::1", 5353, false),
+            ("224.0.0.251", 5353, false),
+            ("ff02::fb", 5353, false),
+            ("0.0.0.0", 5353, false),
+        ] {
+            assert_eq!(config.udp_allowed(ip(addr), port), want, "{addr}:{port}");
+        }
+        // Unicast only: no group to join.
+        assert!(!config.udp_group_allowed(ip("224.0.0.251")));
+    }
+
+    #[test]
     fn every_built_in_template_loads() {
         for t in templates() {
             let config = Config::from_toml(&format!("templates = [\"{}\"]", t.name)).unwrap();
@@ -637,6 +692,18 @@ mod tests {
         }
         assert!(config.udp_allowed(ip("224.0.0.251"), 5353));
         assert!(!config.udp_allowed(ip("ff02::fb"), 5353));
+        // Unicast announcements to the iPhone's own address: local ones only.
+        for (addr, port, want) in [
+            ("192.168.1.23", 5353, true),
+            ("10.0.0.9", 5353, true),
+            ("100.101.102.103", 5353, true),
+            ("192.168.1.23", 53, false),
+            ("192.168.1.23", 62078, false),
+            ("17.253.144.10", 5353, false),
+            ("192.0.2.1", 5353, false),
+        ] {
+            assert_eq!(config.udp_allowed(ip(addr), port), want, "{addr}:{port}");
+        }
         assert!(!config.udp_allowed(ip("239.255.255.250"), 1900));
     }
 
@@ -671,6 +738,18 @@ mod tests {
         }
         assert!(config.udp_allowed(ip("224.0.0.251"), 5353));
         assert!(!config.udp_allowed(ip("ff02::fb"), 5353));
+        // Unicast announcements to the iPhone's own address: local ones only.
+        for (addr, port, want) in [
+            ("192.168.1.23", 5353, true),
+            ("10.0.0.9", 5353, true),
+            ("100.101.102.103", 5353, true),
+            ("192.168.1.23", 53, false),
+            ("192.168.1.23", 62078, false),
+            ("17.253.144.10", 5353, false),
+            ("192.0.2.1", 5353, false),
+        ] {
+            assert_eq!(config.udp_allowed(ip(addr), port), want, "{addr}:{port}");
+        }
         assert!(config.udp_group_allowed(ip("224.0.0.251")));
     }
 

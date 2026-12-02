@@ -409,6 +409,7 @@ func main() {
 		if err != nil {
 			fatalf("--listen: %v", err)
 		}
+		ln = server.WrapListener(ln, log.Printf) // iSH: no accept4
 		var handler http.Handler = srv
 		if manager != nil {
 			// Also answers ACME HTTP-01 challenges when this listener is on port 80.
@@ -566,7 +567,7 @@ func tlsListen(addr string, tc *tls.Config) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	return tls.NewListener(ln, tc), nil
+	return tls.NewListener(server.WrapListener(ln, log.Printf), tc), nil
 }
 
 func acmeManager(f *flags) (*autocert.Manager, error) {

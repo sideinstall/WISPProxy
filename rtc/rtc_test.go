@@ -588,7 +588,8 @@ func TestArrivedOverWebRTC(t *testing.T) {
 		{Name: "lanC", Index: 3, LAN: true, Addrs: []netip.Prefix{netip.MustParsePrefix("192.0.2.10/24")}},
 	}
 	e := startEntryOn(t, nil, []netip.Addr{first, second}, server.SocketHooks{
-		Interfaces: func() ([]netif.Interface, error) { return ifaces, nil },
+		Interfaces:   func() ([]netif.Interface, error) { return ifaces, nil },
+		DefaultRoute: func() (netip.Addr, error) { return netip.MustParseAddr("192.0.2.10"), nil },
 	})
 	port := uint16(e.socks.Port())
 	for addr, want := range map[netip.Addr]string{first: "lanA", second: "lanB"} {
@@ -621,6 +622,15 @@ func TestArrivedOverWebRTC(t *testing.T) {
 		var st server.Status
 		if err := json.Unmarshal(p.expect(wisp.TypeStatus, 0).Payload, &st); err != nil || st.RTC == nil || st.RTC.Port != int(port) {
 			t.Errorf("STATUS %+v %v", st, err)
+		}
+		// The checks went to a loopback address, so relay_ip is the default
+		// route's; peer_ip is where they came from, as it is (on macOS, ::1
+		// may be checked from lo0's fe80::1).
+		if s := st.Session; s == nil || s.RelayIP != "192.0.2.10" {
+			t.Errorf("via %s: session %+v", addr, s)
+		} else if peer, err := netip.ParseAddr(s.PeerIP); err != nil || peer.Zone() != "" || peer.Is4() != addr.Is4() ||
+			!peer.IsLoopback() && !peer.IsLinkLocalUnicast() {
+			t.Errorf("via %s: peer_ip %q", addr, s.PeerIP)
 		}
 		if body := p.expect(wisp.TypePeers, 0).Payload; string(body) != `{"source":"none","peers":[]}` {
 			t.Errorf("PEERS %s", body)

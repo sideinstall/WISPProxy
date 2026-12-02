@@ -164,6 +164,10 @@ func TestRejectsBadInput(t *testing.T) {
 		{"[[allow.udp]]\ncidr = \"224.0.0.251\"\nports = [\"0\"]", ErrPorts}, // "0" is for listening only
 		{"[[allow.udp]]\ncidr = \"224.0.0.251\"\nports = []", ErrEmptyRule},
 		{"[[allow.udp]]\ncidr = \"mdns.local\"\nports = [\"5353\"]", ErrCidr},
+		{"[[allow.udp]]\ncidr = \"Local\"\nports = [\"5353\"]", ErrCidr},
+		{"[[allow.udp]]\ncidr = \"local/8\"\nports = [\"5353\"]", ErrCidr},
+		{"[[allow.udp]]\ncidr = \"local\"\nports = []", ErrEmptyRule},
+		{"[[allow.tailnet]]\ncidr = \"local\"\nports = [\"5353\"]", ErrCidr}, // allow.udp only
 		{"[[allow.udp]]\nports = [\"5353\"]", ErrSyntax},
 		{"[[allow.udp]]\ncidr = \"224.0.0.251\"", ErrSyntax},
 		{"[[allow.udp]]\ncidr = \"224.0.0.251\"\nports = [\"5353\"]\nhosts = []", ErrSyntax},
@@ -395,6 +399,51 @@ func TestListenAndUDPRules(t *testing.T) {
 	base.Merge(c)
 	if len(base.Listen) != 3 || len(base.UDP) != 2 {
 		t.Errorf("merge: %d listen, %d udp", len(base.Listen), len(base.UDP))
+	}
+}
+
+// `cidr = "local"`: the set allow.listen's default `from` lets in.
+func TestUDPLocal(t *testing.T) {
+	c := mustParse(t, `
+		[[allow.udp]]
+		cidr = " local "
+		ports = ["5353"]
+	`)
+	if len(c.UDP) != 1 || !c.UDP[0].Local {
+		t.Fatalf("rules %+v", c.UDP)
+	}
+	for _, tc := range []struct {
+		addr string
+		port uint16
+		want bool
+	}{
+		{"192.168.1.23", 5353, true},
+		{"10.0.0.9", 5353, true},
+		{"172.16.0.9", 5353, true},
+		{"100.101.102.103", 5353, true},
+		{"169.254.3.4", 5353, true},
+		{"127.0.0.1", 5353, true},
+		{"::ffff:192.168.1.23", 5353, true},
+		{"fd7a:115c:a1e0::1", 5353, true},
+		{"fe80::1%en0", 5353, true},
+		{"192.168.1.23", 53, false},
+		{"192.0.2.1", 5353, false},
+		{"17.253.144.10", 5353, false},
+		{"2001:db8::1", 5353, false},
+		{"224.0.0.251", 5353, false},
+		{"ff02::fb", 5353, false},
+		{"0.0.0.0", 5353, false},
+	} {
+		if got := c.UDPAllowed(netip.MustParseAddr(tc.addr), tc.port); got != tc.want {
+			t.Errorf("udp %s:%d: %v", tc.addr, tc.port, got)
+		}
+	}
+	// Unicast only: no group to join.
+	if c.UDPGroupAllowed(netip.MustParseAddr("224.0.0.251")) {
+		t.Error("UDPGroupAllowed")
+	}
+	if summary := c.Summary(); !strings.Contains(summary, "allow udp to local addresses ports 5353") {
+		t.Errorf("summary:\n%s", summary)
 	}
 }
 
