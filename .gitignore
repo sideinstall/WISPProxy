@@ -7,3 +7,5 @@
 target/
 # Release builds (scripts/build.sh)
 /dist/
+# Python bytecode (python/wisp-relay.py run in place)
+__pycache__/

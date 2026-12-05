@@ -43,6 +43,7 @@ import (
 	"github.com/sideinstall/WISPProxy/netif"
 	"github.com/sideinstall/WISPProxy/rtc"
 	"github.com/sideinstall/WISPProxy/server"
+	"github.com/sideinstall/WISPProxy/wgloop"
 )
 
 const devListen = "0.0.0.0:8790"
@@ -92,6 +93,15 @@ type flags struct {
 	pairing  bool    // --out pair: the link opens the pairing page
 	onDevice bool    // --in self: the page is on this host
 
+	wgKey    string // --wg-key
+	wgPeer   string // --wg-peer
+	wgListen string // --wg-listen
+	wgGenKey bool   // --wg-genkey
+
+	// Resolved by checkFlags:
+	wgPrivate wgloop.Key
+	wgPeerKey *wgloop.Key // nil: any peer
+
 	dev     bool
 	verbose bool
 
@@ -131,6 +141,10 @@ func newFlagSet(f *flags, handling flag.ErrorHandling) *flag.FlagSet {
 	fs.StringVar(&f.out, "out", "", "what the proxy does for pages (its `rules`): pair (a TCP listener and mDNS to pair an iPhone; it connects nowhere), sign (pairing, the device's ports on "+onDeviceAddr+", private and tailnet addresses, and Apple's sign-in, developer and anisette hosts: to install), full (anything anywhere: for debugging). Default sign when only the WebRTC entry is served; --config instead for your own rules")
 	fs.StringVar(&f.in, "in", "", "whom the proxy serves (`who`): self (this host itself: loopback, its own addresses, and "+onDeviceAddr+", which LocalDevVPN loops a device's own traffic back from), lan (private, link-local, carrier-grade NAT and tailnet addresses, loopback), or comma-separated CIDRs. Applies to the WebRTC entry and to pages' listeners. Default lan")
 	fs.StringVar(&f.ice, "ice", "", "the WebRTC entry's username, password and certificate (`mode`): random (new on every start; the link stops working) or fixed (kept in --rtc-state; the link keeps working). Default fixed with --in self, random otherwise")
+	fs.StringVar(&f.wgKey, "wg-key", "", "answer WireGuard on --wg-listen with this private `key` (base64, as --wg-genkey or wg genkey prints it), sending every packet back with its source and destination swapped, as LocalDevVPN does: the WireGuard app (Endpoint 127.0.0.1:51820, AllowedIPs "+onDeviceAddr+"/32) then reaches this device at "+onDeviceAddr+". Empty: off")
+	fs.StringVar(&f.wgPeer, "wg-peer", "", "with --wg-key, answer only this public `key` (the WireGuard app's); empty: any key (each peer gets only its own packets back)")
+	fs.StringVar(&f.wgListen, "wg-listen", defaultWGListen, "UDP `addr` for --wg-key, e.g. :51820 for WireGuard clients on other hosts")
+	fs.BoolVar(&f.wgGenKey, "wg-genkey", false, "print a new WireGuard private key and its public key, and exit")
 	fs.BoolVar(&f.dev, "dev", false, "local development preset: --lan, listen on "+devListen+" (unless --listen), the sideinstall template, this host's private subnets (ports 49152-65535) and http://localhost:5173-style origins; added to --config if given")
 	fs.BoolVar(&f.verbose, "v", false, "log every stream, and tsnet's own logs")
 	fs.BoolVar(&f.check, "check", false, "check the config, print what it allows, and exit")
@@ -144,6 +158,7 @@ func newFlagSet(f *flags, handling flag.ErrorHandling) *flag.FlagSet {
 		fmt.Fprintf(out, "  wispproxy                                           # pair and install, for the LAN (also when double-clicked)\n")
 		fmt.Fprintf(out, "  wispproxy --out pair                                # pair only, connecting nowhere\n")
 		fmt.Fprintf(out, "  wispproxy --in self                                 # on the iPhone or iPad itself (iSH)\n")
+		fmt.Fprintf(out, "  wispproxy --in self --wg-key <key>                  # the same, and the WireGuard loop for the WireGuard app\n")
 		fmt.Fprintf(out, "  wispproxy --dev                                     # local development\n")
 		fmt.Fprintf(out, "  wispproxy --config wispproxy.toml --acme wisp.example.com\n")
 		fmt.Fprintf(out, "  wispproxy --config wispproxy.toml --tailnet --hostname wisp\n")
@@ -161,6 +176,11 @@ func newFlagSet(f *flags, handling flag.ErrorHandling) *flag.FlagSet {
 		fmt.Fprintf(out, "                       carry the certificate's fingerprint and a password. Treat the link like a password.\n")
 		fmt.Fprintf(out, "                       If this host's firewall keeps the page out, the page shows a line starting with\n")
 		fmt.Fprintf(out, "                       siw-answer: paste it into the proxy's standard input (its window) and press Enter\n\n")
+		fmt.Fprintf(out, "the WireGuard loop, in place of LocalDevVPN:\n")
+		fmt.Fprintf(out, "  --wg-key <key>       answer WireGuard on UDP %s (--wg-listen), sending every packet back with its\n", defaultWGListen)
+		fmt.Fprintf(out, "                       source and destination swapped: the WireGuard app, with Endpoint %s and\n", defaultWGListen)
+		fmt.Fprintf(out, "                       AllowedIPs %s/32, then reaches this device at %s. --wg-genkey makes a key;\n", onDeviceAddr, onDeviceAddr)
+		fmt.Fprintf(out, "                       --wg-peer <app's public key> answers that app alone\n\n")
 		fmt.Fprintf(out, "a proxy for Sideinstall Web, serving only the WebRTC entry (UDP %s unless --rtc), has three settings:\n", pairingRTC[1:])
 		fmt.Fprintf(out, "  --out pair|sign|full what it does for the page: pair an iPhone (connecting nowhere), *pair and install\n")
 		fmt.Fprintf(out, "                       (the device's ports, Apple's hosts), or anything (for debugging); --config: your own\n")
@@ -275,6 +295,9 @@ func checkFlags(f *flags) error {
 	if f.tlsListen == "" && !f.tailnet && (f.tlsCert != "" || f.acmeDomains != "") {
 		return errors.New("--tls-listen is empty: --tls-cert and --acme need an address")
 	}
+	if err := checkWGFlags(f); err != nil {
+		return err
+	}
 	link := f.link
 	if link == "" {
 		link = string(rtc.PageSettings)
@@ -321,6 +344,13 @@ func main() {
 		if len(config.Templates()) == 0 {
 			fmt.Println("(this build has no built-in templates)")
 		}
+		return
+	case f.wgGenKey:
+		key, err := wgloop.GenerateKey()
+		if err != nil {
+			fatalf("%v", err)
+		}
+		fmt.Printf("private key: %s\npublic key:  %s\n", key, key.Public())
 		return
 	case f.showTemplate != "":
 		t, ok := config.Lookup(f.showTemplate)
@@ -503,6 +533,12 @@ func main() {
 	if entry != nil {
 		entry.start(ctx, srv)
 	}
+	var wg net.PacketConn
+	if f.wgKey != "" {
+		if wg, err = startWGLoop(f, errc); err != nil {
+			fatalf("--wg-listen: %v", err)
+		}
+	}
 	if node != nil {
 		go func() {
 			ln, err := node.listen(ctx, certs)
@@ -530,6 +566,9 @@ func main() {
 	stop()
 	if entry != nil {
 		entry.close()
+	}
+	if wg != nil {
+		wg.Close()
 	}
 	shutdown, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	mu.Lock()

@@ -7,7 +7,7 @@
 // On a Mac, run WISPProxy instead (`wispproxy`, with the same settings).
 // `swift wisp-relay.swift` works there too, for development and testing.
 //
-// Three settings, just below (on a Mac, --out, --in and --ice):
+// Settings, just below (on a Mac, --out, --in, --ice and --wg-key):
 //
 // - What it does for the page (chosenOutbound). `.pair`: the page listens
 //   for the iPhone here (TCP port 50890, or one the system picks) and
@@ -24,10 +24,14 @@
 //   this iPad scans the QR code it shows, and the page connects straight
 //   over the LAN (WebRTC), with no certificate. `.thisDevice`: only Safari
 //   on this iPad, which opens the link (it lists 10.7.0.1 first) and
-//   installs onto this iPad through LocalDevVPN, with the playground and
-//   Safari side by side.
+//   installs onto this iPad through the WireGuard loop below (or
+//   LocalDevVPN), with the playground and Safari side by side.
 // - The link's password (chosenICE): new on every run, or kept so the link
 //   keeps working; kept by default for `.thisDevice` only.
+// - The WireGuard loop (chosenWireGuard), in place of LocalDevVPN: on by
+//   default for `.thisDevice`. A WireGuard peer on 127.0.0.1:51820 that
+//   sends every packet of the WireGuard app's tunnel back with source and
+//   destination swapped, so this device reaches itself at 10.7.0.1.
 //
 // The page reaches it over WebRTC only (UDP 50891). This side is ICE-lite:
 // its offer is in the QR code (ICE ufrag and password, and the SHA-256 of
@@ -83,6 +87,13 @@ let chosenInbound = Inbound.lan
 let chosenICE: ICEMode? = nil
 /// The UDP port the page reaches this relay on.
 let chosenPort: UInt16 = 50891
+/// The WireGuard loop, in place of LocalDevVPN: a WireGuard peer on this
+/// device (UDP 127.0.0.1:51820) for the WireGuard app's tunnel. It sends
+/// every packet back with its source and destination swapped, so the page
+/// reaches this device at 10.7.0.1. Its keys are made once and kept (in
+/// this app's settings); share its config to the WireGuard app once (the
+/// button under the link). nil: on for `.thisDevice`, off otherwise.
+let chosenWireGuard: Bool? = nil
 
 // MARK: - Basics
 
@@ -100,7 +111,7 @@ enum Inbound: Equatable {
 }
 enum ICEMode: String { case random, fixed }
 
-let relayVersion = "1.1.0"
+let relayVersion = "1.2.0"
 let queue = DispatchQueue(label: "sideinstall.wisp-relay")
 
 /// The page the link opens: --site URL, else $SIW_SITE, else the site this
@@ -129,6 +140,22 @@ struct Options {
     var stateFile: String?
     var rotate = false
     var verbose = false
+    var wireGuard = chosenWireGuard
+    var wgKey: String?
+    var wgPeer: String?
+    var wgListen = "127.0.0.1:51820"
+
+    /// The WireGuard loop: as chosen, else with --wg-key, else (in a
+    /// playground) for this device alone.
+    var wgOn: Bool {
+        if let wireGuard { return wireGuard }
+        if wgKey != nil { return true }
+        #if canImport(PlaygroundSupport)
+        return inbound == .thisDevice
+        #else
+        return false
+        #endif
+    }
 
     /// --ice, or its default: fixed for this device alone (or a state file).
     var fixedICE: Bool { (ice ?? (inbound == .thisDevice || stateFile != nil ? .fixed : .random)) == .fixed }
@@ -153,6 +180,12 @@ development and testing.
   --rtc-state FILE  keep the link's credentials in FILE (for testing)
   --rtc-fresh       a new link this run, kept nowhere
   --rtc-rotate      a new link this run, kept for the next ones
+  --wg-key KEY      answer WireGuard on --wg-listen with this private key (base64), sending every
+                    packet back with source and destination swapped, as LocalDevVPN does: the
+                    WireGuard app (Endpoint 127.0.0.1:51820, AllowedIPs 10.7.0.1/32) then reaches
+                    this device at 10.7.0.1
+  --wg-peer KEY     with --wg-key, answer only this public key (the WireGuard app's)
+  --wg-listen ADDR  IPv4 address and UDP port for --wg-key (default 127.0.0.1:51820)
   -v, --verbose     log every stream
   -h, --help        this help
 
@@ -203,12 +236,27 @@ func parseOptions() -> Options {
             o.site = s
         case "--rtc-state": o.stateFile = value(arg)
         case "--rtc-rotate": o.rotate = true
+        case "--wg-key":
+            let k = value(arg)
+            guard WGKey.parse(k) != nil else { bad("--wg-key takes a WireGuard private key (44 characters of base64)") }
+            o.wgKey = k
+        case "--wg-peer":
+            let k = value(arg)
+            guard WGKey.parse(k) != nil else { bad("--wg-peer takes a WireGuard public key (44 characters of base64)") }
+            o.wgPeer = k
+        case "--wg-listen":
+            let v = value(arg)
+            guard splitIPv4Port(v) != nil else { bad("--wg-listen takes an IPv4 address and port, like 127.0.0.1:51820") }
+            o.wgListen = v
         case "-v", "--verbose": o.verbose = true
         case "-h", "--help":
             print(usage)
             exit(0)
         default: bad("unknown option \(arg)")
         }
+    }
+    if o.wgKey == nil && (o.wgPeer != nil || o.wgListen != "127.0.0.1:51820") {
+        bad("--wg-peer and --wg-listen go with --wg-key")
     }
     #endif
     return o
@@ -3247,6 +3295,511 @@ func statusJSON(for peer: RtcPeer?) -> Bytes {
         session: relayIP == nil && peerIP == nil ? nil : .init(relay_ip: relayIP, peer_ip: peerIP)))
 }
 
+// MARK: - The WireGuard loop
+
+// A minimal WireGuard peer for the WireGuard app's tunnel on this device
+// (AllowedIPs 10.7.0.1/32, Endpoint 127.0.0.1:51820): it answers
+// handshakes and sends every data packet back with its source and
+// destination swapped, as LocalDevVPN does, so this device reaches its own
+// services at 10.7.0.1 from an address that isn't its own. It runs on a
+// thread of its own with its own socket, apart from the relay's queue: the
+// two meet only through iOS's routing. It only answers. Left out on
+// purpose: cookies, replay windows, timestamp checks, preshared keys.
+
+/// BLAKE2s (RFC 7693), which WireGuard hashes with and CryptoKit lacks.
+struct BLAKE2s {
+    private static let iv: [UInt32] = [
+        0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A,
+        0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19,
+    ]
+    private static let sigma: [[Int]] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+        [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+        [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+        [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+        [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+        [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+        [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+        [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+        [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+    ]
+
+    private var h: [UInt32]
+    private var t: UInt64 = 0
+    private var buffer: [UInt8] = []
+    private let outLength: Int
+
+    /// A hash of outLength bytes (1...32), keyed if key isn't empty (up to 32 bytes).
+    init(outLength: Int = 32, key: [UInt8] = []) {
+        precondition((1...32).contains(outLength) && key.count <= 32)
+        self.outLength = outLength
+        h = Self.iv
+        h[0] ^= 0x0101_0000 ^ (UInt32(key.count) << 8) ^ UInt32(outLength)
+        if !key.isEmpty {
+            buffer = key + [UInt8](repeating: 0, count: 64 - key.count)
+        }
+    }
+
+    mutating func update<S: Sequence>(_ data: S) where S.Element == UInt8 {
+        for byte in data {
+            if buffer.count == 64 {
+                t += 64
+                compress(last: false)
+                buffer.removeAll(keepingCapacity: true)
+            }
+            buffer.append(byte)
+        }
+    }
+
+    mutating func finalize() -> [UInt8] {
+        t += UInt64(buffer.count)
+        buffer += [UInt8](repeating: 0, count: 64 - buffer.count)
+        compress(last: true)
+        var out: [UInt8] = []
+        out.reserveCapacity(32)
+        for word in h {
+            out += [UInt8(word & 0xFF), UInt8(word >> 8 & 0xFF), UInt8(word >> 16 & 0xFF), UInt8(word >> 24)]
+        }
+        return Array(out.prefix(outLength))
+    }
+
+    static func hash(_ parts: [UInt8]..., outLength: Int = 32, key: [UInt8] = []) -> [UInt8] {
+        var b = BLAKE2s(outLength: outLength, key: key)
+        for p in parts { b.update(p) }
+        return b.finalize()
+    }
+
+    private mutating func compress(last: Bool) {
+        var m = [UInt32](repeating: 0, count: 16)
+        for i in 0..<16 {
+            m[i] = UInt32(buffer[i * 4]) | UInt32(buffer[i * 4 + 1]) << 8 | UInt32(buffer[i * 4 + 2]) << 16 | UInt32(buffer[i * 4 + 3]) << 24
+        }
+        var v = h + Self.iv
+        v[12] ^= UInt32(truncatingIfNeeded: t)
+        v[13] ^= UInt32(truncatingIfNeeded: t >> 32)
+        if last { v[14] = ~v[14] }
+        @inline(__always) func rotr(_ x: UInt32, _ n: UInt32) -> UInt32 { x >> n | x << (32 - n) }
+        @inline(__always) func g(_ a: Int, _ b: Int, _ c: Int, _ d: Int, _ x: UInt32, _ y: UInt32) {
+            v[a] = v[a] &+ v[b] &+ x
+            v[d] = rotr(v[d] ^ v[a], 16)
+            v[c] = v[c] &+ v[d]
+            v[b] = rotr(v[b] ^ v[c], 12)
+            v[a] = v[a] &+ v[b] &+ y
+            v[d] = rotr(v[d] ^ v[a], 8)
+            v[c] = v[c] &+ v[d]
+            v[b] = rotr(v[b] ^ v[c], 7)
+        }
+        for s in Self.sigma {
+            g(0, 4, 8, 12, m[s[0]], m[s[1]])
+            g(1, 5, 9, 13, m[s[2]], m[s[3]])
+            g(2, 6, 10, 14, m[s[4]], m[s[5]])
+            g(3, 7, 11, 15, m[s[6]], m[s[7]])
+            g(0, 5, 10, 15, m[s[8]], m[s[9]])
+            g(1, 6, 11, 12, m[s[10]], m[s[11]])
+            g(2, 7, 8, 13, m[s[12]], m[s[13]])
+            g(3, 4, 9, 14, m[s[14]], m[s[15]])
+        }
+        for i in 0..<8 { h[i] ^= v[i] ^ v[i + 8] }
+    }
+}
+
+enum WGKey {
+    static func newPrivate() -> [UInt8] {
+        var k = [UInt8](Curve25519.KeyAgreement.PrivateKey().rawRepresentation)
+        k[0] &= 248
+        k[31] = k[31] & 127 | 64
+        return k
+    }
+
+    static func publicKey(_ priv: [UInt8]) throws -> [UInt8] {
+        [UInt8](try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: priv).publicKey.rawRepresentation)
+    }
+
+    static func parse(_ s: String) -> [UInt8]? {
+        guard let d = Data(base64Encoded: s.trimmingCharacters(in: .whitespacesAndNewlines)), d.count == 32 else { return nil }
+        return [UInt8](d)
+    }
+
+    static func string(_ k: [UInt8]) -> String { Data(k).base64EncodedString() }
+}
+
+/// Sendable: the sessions are its thread's alone; stats and notes go through lock.
+final class WGLoop: @unchecked Sendable {
+    struct Stats {
+        var handshakes = 0
+        var lastHandshake: Date?
+        var peer = ""
+        var from = ""
+        var reflected = 0
+        var bytes = 0
+        var lastPacket: Date?
+    }
+
+    private final class Session {
+        let recv: SymmetricKey
+        let send: SymmetricKey
+        let peerIndex: [UInt8]
+        var sent: UInt64 = 0
+        let created = Date()
+
+        init(recv: [UInt8], send: [UInt8], peerIndex: [UInt8]) {
+            self.recv = SymmetricKey(data: recv)
+            self.send = SymmetricKey(data: send)
+            self.peerIndex = peerIndex
+        }
+    }
+
+    private static let construction = Array("Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s".utf8)
+    private static let identifier = Array("WireGuard v1 zx2c4 Jason@zx2c4.com".utf8)
+    private static let labelMAC1 = Array("mac1----".utf8)
+    private static let rejectAfter: TimeInterval = 180
+    private static let maxSessions = 256
+
+    let privateKey: [UInt8]
+    let publicKey: [UInt8]
+    let peer: [UInt8]?
+    var log: (String) -> Void = { print($0) }
+
+    private let chain0: [UInt8]
+    private let hash0: [UInt8]
+    private let mac1Key: [UInt8]
+    private var sessions: [UInt32: Session] = [:]
+    private var seen = Set<String>()
+    private let lock = NSLock()
+    private var current = Stats()
+    private var fd: Int32 = -1
+    private var running = false
+
+    /// peer: the only public key answered; nil answers any.
+    init(privateKey: [UInt8], peer: [UInt8]?) throws {
+        self.privateKey = privateKey
+        self.peer = peer
+        publicKey = try WGKey.publicKey(privateKey)
+        chain0 = BLAKE2s.hash(Self.construction)
+        hash0 = BLAKE2s.hash(BLAKE2s.hash(chain0, Self.identifier), publicKey)
+        mac1Key = BLAKE2s.hash(Self.labelMAC1, publicKey)
+    }
+
+    var stats: Stats {
+        lock.lock()
+        defer { lock.unlock() }
+        return current
+    }
+
+    // MARK: The socket
+
+    /// Binds host:port (UDP) and answers on a thread of its own until stop().
+    func start(host: String, port: UInt16) throws {
+        let s = socket(AF_INET, SOCK_DGRAM, 0)
+        guard s >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard inet_pton(AF_INET, host, &addr.sin_addr) == 1 else {
+            close(s)
+            throw POSIXError(.EINVAL)
+        }
+        var timeout = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var size: Int32 = 4 << 20
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(s, SOL_SOCKET, SO_SNDBUF, &size, socklen_t(MemoryLayout<Int32>.size))
+        let bound = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+        }
+        guard bound == 0 else {
+            let e = errno
+            close(s)
+            throw POSIXError(POSIXErrorCode(rawValue: e) ?? .EIO)
+        }
+        fd = s
+        running = true
+        let thread = Thread { [self] in serve(s) }
+        thread.name = "wgloop"
+        thread.qualityOfService = .userInitiated
+        thread.start()
+    }
+
+    func stop() {
+        running = false
+    }
+
+    private func serve(_ s: Int32) {
+        var buf = [UInt8](repeating: 0, count: 65536)
+        var from = sockaddr_storage()
+        while running {
+            var len = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let n = withUnsafeMutablePointer(to: &from) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { recvfrom(s, &buf, buf.count, 0, $0, &len) }
+            }
+            if n < 0 {
+                if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR { continue }
+                log("receive: \(String(cString: strerror(errno)))")
+                Thread.sleep(forTimeInterval: 0.2)
+                continue
+            }
+            guard let reply = handle(buf[0..<n], from: describe(from)) else { continue }
+            _ = reply.withUnsafeBytes { r in
+                withUnsafePointer(to: &from) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sendto(s, r.baseAddress, r.count, 0, $0, len) }
+                }
+            }
+        }
+        close(s)
+    }
+
+    private func describe(_ a: sockaddr_storage) -> String {
+        var a = a
+        guard a.ss_family == sa_family_t(AF_INET) else { return "?" }
+        return withUnsafePointer(to: &a) {
+            $0.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { p in
+                var ip = p.pointee.sin_addr
+                var text = [CChar](repeating: 0, count: 32)
+                inet_ntop(AF_INET, &ip, &text, socklen_t(text.count))
+                let host = String(decoding: text.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+                return "\(host):\(UInt16(bigEndian: p.pointee.sin_port))"
+            }
+        }
+    }
+
+    // MARK: WireGuard
+
+    /// The reply to one datagram, if any.
+    func handle(_ msg: ArraySlice<UInt8>, from: String) -> [UInt8]? {
+        let m = Array(msg)
+        guard m.count >= 4, m[1] == 0, m[2] == 0, m[3] == 0 else { return nil }
+        switch m[0] {
+        case 1: return try? initiation(m, from: from)
+        case 4: return data(m)
+        default: return nil
+        }
+    }
+
+    private func initiation(_ m: [UInt8], from: String) throws -> [UInt8]? {
+        guard m.count == 148, BLAKE2s.hash(Array(m[0..<116]), outLength: 16, key: mac1Key) == Array(m[116..<132]) else { return nil }
+        let sender = Array(m[4..<8])
+        let e = Array(m[8..<40])
+        var h = BLAKE2s.hash(hash0, e)
+        var c = kdf(1, chain0, e)[0]
+        var k: [UInt8]
+        (c, k) = kdf2(c, try dh(privateKey, e))
+        let peerKey = try open(k, 0, Array(m[40..<88]), aad: h)
+        h = BLAKE2s.hash(h, Array(m[40..<88]))
+        let peerString = WGKey.string(peerKey)
+        if let peer, peer != peerKey {
+            note("refused \(peerString)", "refused a handshake from \(from): its public key \(peerString) isn't the one allowed")
+            return nil
+        }
+        (c, k) = kdf2(c, try dh(privateKey, peerKey))
+        _ = try open(k, 0, Array(m[88..<116]), aad: h)
+        h = BLAKE2s.hash(h, Array(m[88..<116]))
+
+        let eph = WGKey.newPrivate()
+        let ephPub = try WGKey.publicKey(eph)
+        let index = newIndex()
+        h = BLAKE2s.hash(h, ephPub)
+        c = kdf(1, c, ephPub)[0]
+        c = kdf(1, c, try dh(eph, e))[0]
+        c = kdf(1, c, try dh(eph, peerKey))[0]
+        let ctk = kdf(3, c, [UInt8](repeating: 0, count: 32))
+        c = ctk[0]
+        h = BLAKE2s.hash(h, ctk[1])
+        let empty = try seal(ctk[2], 0, [], aad: h)
+
+        var r: [UInt8] = [2, 0, 0, 0]
+        r += withUnsafeBytes(of: index.littleEndian, Array.init)
+        r += sender + ephPub + empty
+        r += BLAKE2s.hash(r, outLength: 16, key: BLAKE2s.hash(Self.labelMAC1, peerKey))
+        r += [UInt8](repeating: 0, count: 16)
+
+        let keys = kdf(2, c, [])
+        sessions[index] = Session(recv: keys[0], send: keys[1], peerIndex: sender)
+        lock.lock()
+        current.handshakes += 1
+        current.lastHandshake = Date()
+        current.peer = peerString
+        current.from = from
+        lock.unlock()
+        note(peerString + " " + from, "handshake from \(from), public key \(peerString)")
+        return r
+    }
+
+    private func newIndex() -> UInt32 {
+        let now = Date()
+        sessions = sessions.filter { now.timeIntervalSince($0.value.created) <= Self.rejectAfter }
+        while sessions.count >= Self.maxSessions, let oldest = sessions.min(by: { $0.value.created < $1.value.created }) {
+            sessions[oldest.key] = nil
+        }
+        while true {
+            let i = UInt32.random(in: .min ... .max)
+            if sessions[i] == nil { return i }
+        }
+    }
+
+    private func data(_ m: [UInt8]) -> [UInt8]? {
+        guard m.count >= 32 else { return nil }
+        let index = UInt32(m[4]) | UInt32(m[5]) << 8 | UInt32(m[6]) << 16 | UInt32(m[7]) << 24
+        guard let s = sessions[index], Date().timeIntervalSince(s.created) <= Self.rejectAfter else { return nil }
+        var counter: UInt64 = 0
+        for i in 0..<8 { counter |= UInt64(m[8 + i]) << (8 * UInt64(i)) }
+        guard let sealed = try? ChaChaPoly.SealedBox(combined: nonce(counter) + m[16...]),
+              let opened = try? ChaChaPoly.open(sealed, using: s.recv) else { return nil }
+        var p = [UInt8](opened)
+        guard !p.isEmpty, swap(&p) else { return nil } // empty: a keepalive
+        guard let box = try? ChaChaPoly.seal(p, using: s.send, nonce: ChaChaPoly.Nonce(data: nonce(s.sent))) else { return nil }
+        var out: [UInt8] = [4, 0, 0, 0]
+        out += s.peerIndex
+        out += withUnsafeBytes(of: s.sent.littleEndian, Array.init)
+        out += box.ciphertext
+        out += box.tag
+        s.sent += 1
+        lock.lock()
+        current.reflected += 1
+        current.bytes += p.count
+        current.lastPacket = Date()
+        lock.unlock()
+        return out
+    }
+
+    /// Swaps an IPv4 or IPv6 packet's source and destination. The checksums
+    /// are sums over both, so they stay right.
+    private func swap(_ p: inout [UInt8]) -> Bool {
+        switch p[0] >> 4 {
+        case 4 where p.count >= 20:
+            for i in 12..<16 { p.swapAt(i, i + 4) }
+        case 6 where p.count >= 40:
+            for i in 8..<24 { p.swapAt(i, i + 16) }
+        default:
+            return false
+        }
+        return true
+    }
+
+    private func note(_ key: String, _ line: String) {
+        lock.lock()
+        let new = seen.insert(key).inserted
+        if seen.count > 1000 { seen.removeAll() }
+        lock.unlock()
+        if new { log(line) }
+    }
+
+    // MARK: Primitives
+
+    private func nonce(_ counter: UInt64) -> [UInt8] {
+        [0, 0, 0, 0] + withUnsafeBytes(of: counter.littleEndian, Array.init)
+    }
+
+    private func dh(_ priv: [UInt8], _ pub: [UInt8]) throws -> [UInt8] {
+        let shared = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: priv)
+            .sharedSecretFromKeyAgreement(with: Curve25519.KeyAgreement.PublicKey(rawRepresentation: pub))
+        return shared.withUnsafeBytes { Array($0) }
+    }
+
+    private func seal(_ key: [UInt8], _ counter: UInt64, _ plain: [UInt8], aad: [UInt8]) throws -> [UInt8] {
+        let box = try ChaChaPoly.seal(plain, using: SymmetricKey(data: key), nonce: ChaChaPoly.Nonce(data: nonce(counter)), authenticating: aad)
+        return [UInt8](box.ciphertext) + [UInt8](box.tag)
+    }
+
+    private func open(_ key: [UInt8], _ counter: UInt64, _ sealed: [UInt8], aad: [UInt8]) throws -> [UInt8] {
+        let box = try ChaChaPoly.SealedBox(combined: nonce(counter) + sealed)
+        return [UInt8](try ChaChaPoly.open(box, using: SymmetricKey(data: key), authenticating: aad))
+    }
+
+    private func hmac(_ key: [UInt8], _ data: [UInt8]) -> [UInt8] {
+        var k = key + [UInt8](repeating: 0, count: 64 - key.count)
+        let inner = BLAKE2s.hash(k.map { $0 ^ 0x36 }, data)
+        k = k.map { $0 ^ 0x5C }
+        return BLAKE2s.hash(k, inner)
+    }
+
+    /// WireGuard's HKDF over HMAC-BLAKE2s, n outputs.
+    private func kdf(_ n: Int, _ key: [UInt8], _ input: [UInt8]) -> [[UInt8]] {
+        let prk = hmac(key, input)
+        var out: [[UInt8]] = []
+        var prev: [UInt8] = []
+        for i in 1...n {
+            prev = hmac(prk, prev + [UInt8(i)])
+            out.append(prev)
+        }
+        return out
+    }
+
+    private func kdf2(_ key: [UInt8], _ input: [UInt8]) -> ([UInt8], [UInt8]) {
+        let o = kdf(2, key, input)
+        return (o[0], o[1])
+    }
+}
+
+/// "1.2.3.4:5" as an IPv4 address and port.
+func splitIPv4Port(_ text: String) -> (host: String, port: UInt16)? {
+    let parts = text.split(separator: ":", omittingEmptySubsequences: false)
+    guard parts.count == 2, let port = UInt16(parts[1]), port > 0 else { return nil }
+    var a = in_addr()
+    guard inet_pton(AF_INET, String(parts[0]), &a) == 1 else { return nil }
+    return (String(parts[0]), port)
+}
+
+nonisolated(unsafe) var wgLoop: WGLoop?
+nonisolated(unsafe) var wgTimer: DispatchSourceTimer?
+
+/// A WireGuard key made once and kept in this app's settings.
+func keptWGKey(_ name: String) -> [UInt8] {
+    if let s = UserDefaults.standard.string(forKey: name), let k = WGKey.parse(s) { return k }
+    let k = WGKey.newPrivate()
+    UserDefaults.standard.set(WGKey.string(k), forKey: name)
+    return k
+}
+
+/// Starts the WireGuard loop (--wg-key, or kept keys in a playground).
+func startWireGuard() {
+    let serverKey = options.wgKey.flatMap(WGKey.parse) ?? keptWGKey("wgServerKey")
+    // With a key of its own (--wg-key), the WireGuard app keeps its own
+    // key too; otherwise this side makes the app's, for a config to share.
+    let clientKey = options.wgKey == nil ? keptWGKey("wgClientKey") : nil
+    let peer = options.wgPeer.flatMap(WGKey.parse)
+    guard let (host, port) = splitIPv4Port(options.wgListen) else { return }
+    let loop: WGLoop
+    do {
+        loop = try WGLoop(privateKey: serverKey, peer: peer)
+        loop.log = { line in queue.async { log("WireGuard: " + line) } }
+        try loop.start(host: host, port: port)
+    } catch {
+        say("The WireGuard loop can't listen on UDP \(options.wgListen): \(error.localizedDescription). Is another one running?")
+        return
+    }
+    wgLoop = loop
+    let pub = WGKey.string(loop.publicKey)
+    let endpoint = host == "0.0.0.0" ? "127.0.0.1:\(port)" : options.wgListen
+    say("WireGuard loop on UDP \(options.wgListen) (\(peer == nil ? "any peer key" : "only " + WGKey.string(peer!))): every packet goes back with its source and destination swapped.")
+    say("  The WireGuard app's tunnel: [Peer] PublicKey = \(pub), Endpoint = \(endpoint), AllowedIPs = \(IP.localDevVPN)/32.")
+    #if canImport(PlaygroundSupport)
+    var config = ""
+    if let clientKey {
+        config = "[Interface]\nPrivateKey = \(WGKey.string(clientKey))\nAddress = 10.7.0.2/32\n\n[Peer]\nPublicKey = \(pub)\nAllowedIPs = \(IP.localDevVPN)/32\nEndpoint = \(endpoint)\n"
+    }
+    DispatchQueue.main.async {
+        screen.wgKey = pub
+        screen.wgConfig = config
+        screen.wg = "Waiting for the WireGuard app's handshake."
+    }
+    let t = DispatchSource.makeTimerSource(queue: queue)
+    t.schedule(deadline: .now() + 1, repeating: 1)
+    t.setEventHandler {
+        let s = loop.stats
+        guard let at = s.lastHandshake else { return }
+        var text = "Handshake \(Int(-at.timeIntervalSinceNow)) s ago (\(s.handshakes) in all); \(s.reflected) packets looped back, " + String(format: "%.1f MB", Double(s.bytes) / 1e6)
+        if let last = s.lastPacket { text += ", the last \(Int(-last.timeIntervalSinceNow)) s ago" }
+        DispatchQueue.main.async { screen.wg = text + "." }
+    }
+    t.resume()
+    wgTimer = t
+    #else
+    _ = clientKey
+    #endif
+}
+
 // MARK: - QR code
 
 /// The QR code's modules (true = dark), from Core Image.
@@ -3306,6 +3859,9 @@ final class Screen: ObservableObject {
     @Published var lines: [String] = []
     @Published var scanning = false
     @Published var note = ""
+    @Published var wg = ""
+    @Published var wgKey = ""
+    @Published var wgConfig = ""
 }
 
 let screen = Screen()
@@ -3342,12 +3898,38 @@ struct ScreenView: View {
                     }
                 }
                 #endif
+                if !model.wgKey.isEmpty { wireGuardBox }
                 Divider()
                 ForEach(Array(model.lines.enumerated()), id: \.offset) { line in
                     Text(line.element).font(.system(.caption, design: .monospaced))
                 }
             }
             .padding()
+        }
+    }
+
+    /// The WireGuard loop: its state, and its config for the WireGuard app.
+    var wireGuardBox: some View {
+        GroupBox("WireGuard loop") {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(model.wg).font(.callout)
+                Text("Public key: \(model.wgKey)").font(.system(.caption2, design: .monospaced)).textSelection(.enabled)
+                #if canImport(UIKit)
+                if !model.wgConfig.isEmpty {
+                    HStack {
+                        if #available(iOS 16.0, *) {
+                            ShareLink(item: wgConfigFile(model.wgConfig)) {
+                                Label("Share to WireGuard", systemImage: "square.and.arrow.up")
+                            }
+                        }
+                        Button("Copy config") { UIPasteboard.general.string = model.wgConfig }
+                    }
+                    Text("Once: Share to WireGuard (or Save to Files, then WireGuard › + › Create from file). Then turn that tunnel on whenever the page installs.")
+                        .font(.footnote).foregroundColor(.secondary)
+                }
+                #endif
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -3380,6 +3962,13 @@ struct ScreenView: View {
 }
 
 #if canImport(UIKit)
+/// The WireGuard app's config as a file to share (wgloop.conf names the tunnel).
+func wgConfigFile(_ text: String) -> URL {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("wgloop.conf")
+    try? text.write(to: url, atomically: true, encoding: .utf8)
+    return url
+}
+
 /// Asks for the camera once, then shows the scanner.
 @MainActor func startScanning() {
     let denied = "The camera isn't allowed: turn it on for Swift Playgrounds in Settings › Privacy & Security › Camera, or paste the line into the field."
@@ -3495,8 +4084,9 @@ func profileTitle() -> String {
 func steps() -> [String] {
     var out: [String]
     if options.inbound == .thisDevice {
-        out = ["1. Open the link in Safari on this iPad (Copy, or Open): the page takes this relay as its connection. The link keeps working: at 10.7.0.1 while LocalDevVPN is connected, else at this iPad's Wi-Fi address.",
-               "2. Connect LocalDevVPN, and keep Swift Playgrounds and Safari side by side (Split View): a playground in the background is suspended.",
+        let vpn = options.wgOn ? "the WireGuard tunnel" : "LocalDevVPN"
+        out = ["1. Open the link in Safari on this iPad (Copy, or Open): the page takes this relay as its connection. The link keeps working: at 10.7.0.1 while \(vpn) is connected, else at this iPad's Wi-Fi address.",
+               "2. Connect \(vpn)\(options.wgOn ? " (the WireGuard loop below)" : ""), and keep Swift Playgrounds and Safari side by side (Split View): a playground in the background is suspended.",
                "3. Pair in the page (Devices › Add › Wireless Pair › Direct), then install. The page reaches this iPad at 10.7.0.1."]
         #if !canImport(PlaygroundSupport)
         out.append("Keep this running while the page uses it (Ctrl+C stops it).")
@@ -3575,6 +4165,7 @@ func main() {
     queue.async {
         server.start(ready: {
             showLink()
+            if options.wgOn { startWireGuard() }
             log("Waiting for the page on UDP port \(options.port)…")
         }, failed: { why in
             stop("Can't start: \(why). Is another relay running on this device?")

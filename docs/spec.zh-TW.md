@@ -200,6 +200,19 @@ https 網頁只能連 `wss://`，而且對方的憑證要被信任；區網裡�
 
 安裝程式 `install.sh`（放在 repo 根目錄，取代小幫手的 `helper.sh`）：從最新的 release 下載這台機器的 lite 版到 `$TMPDIR`，用 release 的 `SHA256SUMS` 檢查，再用預設值（協助）加上 `sh -s --` 後面的參數執行。它只依機器的架構挑版本（`i386` 到 `i686` 的 Linux，例如 iPhone 上的 iSH，下載 `linux-i386`），參數原樣傳下去，不把模式綁在平台上。有 `--in self` 時，執行檔放在 `~/.local/bin`，並問一次要不要在打開 shell 時自動啟動（在 `~/.profile` 加一段有標記、帶同樣參數的設定，記錄寫到 `~/.wispproxy.log`，刪掉那段就不再自動啟動），relay 已經在跑時只印出它的連結，並提醒安裝前先連上 LocalDevVPN。保活（2026-12-03）跟 relay 分開，用安裝程式自己的 `--keepalive <方式>` 指定，不傳給 wispproxy：iOS 上能跑 relay 的 App（iSH、a-Shell、Minis、Swift Playgrounds、Scriptable、rootshell）讓自己在 Safari 前景時繼續執行的方法都不一樣，所以由使用者選，不靠偵測。目前有 `ish`（在背景讀 `/dev/location`，relay 結束時停掉；沒有 `/dev/location` 就直接報錯；自動啟動那段也會帶上）和預設的 `none`。網頁的 relay 說明在「對象」選「自己」、平台選 Linux / macOS 時多一排「保活方式」（iSH；無：iPad 上把 App 和 Safari 開成多視窗並排、兩個都在前景，或是在電腦上），選 iSH 時指令改用 `wget -qO-` 並加上 `--keepalive ish`，選無時先試 curl、沒有再用 wget（iPad 上的 iSH 也沒有 curl）。它的 `# published-site` 那一行由發布網站的 `scripts/publish-site.sh` 填上網站的網址（網站上叫 `relay.sh`），`$SIW_SITE` 可以蓋過它。Windows 直接下載 `wispproxy-lite-windows-x86_64.exe` 雙擊；只要配對就下載 `wispproxy-lite-windows-x86_64-pair.exe`。它是同一個程式，不帶參數啟動時，檔名裡的 `-pair` 等於 `--out pair`、`-self` 等於 `--in self`。
 
+### Go 版的 WireGuard 迴環：`--wg-key`（2026-12-04）
+
+LocalDevVPN 把裝置送往 `10.7.0.1` 的流量交換來源和目的後送回裝置本身，裝置自己的服務（lockdownd、配對和通道的 listener）看到的連線來自 `10.7.0.1`，不是來自本機，relay 也在那裡連到它們。`--wg-key <私鑰>` 讓 relay 對 WireGuard App 做同一件事，就不需要 LocalDevVPN：
+
+- `wgloop/` 是最精簡的 WireGuard 端點：回應握手（Noise IKpsk2），把每個資料封包的 IPv4 或 IPv6 來源和目的交換後，送回它來的地方（檢查碼是兩者的和，交換後不用重算）。它從不主動握手。刻意不做：cookie（沒有負載過高模式）、重送視窗、握手時間戳檢查、預先共用金鑰。
+- `--wg-peer <公鑰>`：只回應這把公鑰（WireGuard App 的）；不給就回應任何公鑰，反正每個對方只會拿回自己的封包。
+- `--wg-listen <位址>`：預設 `127.0.0.1:51820`；給 `:51820` 的話，別台主機上的 WireGuard 客戶端也能用（封包經過網路送回它）。
+- `--wg-genkey` 印一組新的私鑰和公鑰後結束。`--wg-key` 只是在 relay 原本服務的東西之外多加這個迴環，不會單獨讓 relay 開始服務。
+- WireGuard App 的通道（從頭建立）：位址填 `10.7.0.1` 以外的任何位址（例如 `10.7.0.2/32`）；對等的公鑰填 relay 記錄裡印的那把，端點 `127.0.0.1:51820`，允許的 IP `10.7.0.1/32`。
+- Swift relay（`swift/wisp-relay.swift`，1.2.0）也有同一個迴環：`chosenWireGuard`，預設在 `.thisDevice` 時開，金鑰存在 App 的 UserDefaults，畫面上的「Share to WireGuard」把設定檔交給 WireGuard App；在 Mac 上用 `--wg-key`、`--wg-peer`、`--wg-listen`。迴環有自己的執行緒和 socket，不走 relay 的 queue，兩邊只透過 iOS 的路由接起來。
+- Python relay（`python/wisp-relay.py`）是 Swift relay 給 a-Shell 用的移植版，指令列和記錄跟 Swift 版一樣，另外有迴環。在 a-Shell 裡不帶參數時：只服務這台（`--in self`）、開迴環（金鑰存在 `~/Documents/.ashell-wg.json`，WireGuard App 的設定檔寫到 `~/Documents/ashell-loop.conf`），並用 a-Shell 自己的瀏覽器（`internalbrowser`）打開帶連結的 Sideinstall Web。a-Shell 會把沒有 `%` 的網址整個 percent-encode（連 `#` 也會），所以給它的網址把 `relay=` 裡的 `:` 寫成 `%3A`。Bonjour 透過 `ctypes` 呼叫 dns_sd（跟 Swift 版一樣：註冊宣告、PEERS、解析 `.local`），沒有的話改送原始的多播、PEERS 列空的、`.local` 交給 `getaddrinfo`。`interop/swiftrelay` 的測試用 `SWIFT_RELAY_BIN` 指到執行它的腳本就能跑，在 macOS 上全部通過（STATUS 的名稱接受 `wisp-relay-python`）。
+- 測試：`wgloop` 用 wireguard-go（WireGuard App 用的引擎，tailscale 的分支，`tun/tuntest` 的 channel TUN）當客戶端：IPv4 和 IPv6 封包交換後回來、同一個 session 連續 200 個封包、`--wg-peer` 擋掉別的公鑰、伺服器公鑰給錯就握不了手；`checkWGFlags` 的參數組合。另外在這台 Mac 上用 wireguard-go 加 gVisor netstack 的客戶端實測：在通道裡經 `10.7.0.1` 連回自己，100 MB 來回完整，連線撐過 2 分鐘一次的重新握手。實機上的 iSH 和 WireGuard App 還要測。
+
 ### 通用探測 API（選用）
 
 只有量過、確定網頁經 Wisp 探測太慢時才做。規則全部由呼叫端提供，relay 不知道自己在找什麼：

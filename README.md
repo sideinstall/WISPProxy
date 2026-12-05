@@ -68,7 +68,7 @@ template's rules.
 | Both | `--tailnet --lan` | `wss://<hostname>.<tailnet>.ts.net/wisp/`, through the Tailscale app | Works over the tailnet |
 | Helping | No arguments (double-click it), or the [installer](#the-installer), on any computer on the iPhone's Wi-Fi | Its [WebRTC entry](#sideinstall-web-relay---out---in---ice), from the QR code it prints, as the page's connection | Works: the proxy dials the iPhone at its Wi-Fi address |
 | Pairing only | `--out pair` on any computer on the iPhone's Wi-Fi | Its [WebRTC entry](#sideinstall-web-relay---out---in---ice), for pairing only, beside the page's own connection (any setup above, or another relay) | Not through it: it connects nowhere |
-| On the device | `--in self` in iSH on the iPhone itself (the installer runs it there), with LocalDevVPN | Its [WebRTC entry](#sideinstall-web-relay---out---in---ice), with the link it prints (it keeps working), as the page's connection | Works: the proxy dials the iPhone at `10.7.0.1`, which LocalDevVPN loops back to it |
+| On the device | `--in self` in iSH on the iPhone itself (the installer runs it there), with LocalDevVPN, or with the WireGuard app and [`--wg-key`](#wireguard-loop---wg-key) | Its [WebRTC entry](#sideinstall-web-relay---out---in---ice), with the link it prints (it keeps working), as the page's connection | Works: the proxy dials the iPhone at `10.7.0.1`, which LocalDevVPN loops back to it |
 
 The two with `--tailnet` can add `--exit-node` to send what the tailnet
 doesn't own (Apple's and the anisette servers' hosts, LAN addresses) out of a
@@ -642,6 +642,7 @@ Three settings, each with a default (*):
 wispproxy                    # helping an iPhone on this computer's Wi-Fi: --out sign --in lan --ice random
 wispproxy --out pair         # pairing only, beside the page's own connection
 wispproxy --in self          # in iSH on the iPhone itself, with LocalDevVPN: --out sign --ice fixed
+wispproxy --in self --wg-key <key>   # the same, with the WireGuard app in place of LocalDevVPN
 ```
 
 What it prints and where the link goes follow the settings:
@@ -674,6 +675,37 @@ the page shows a line starting with `siw-answer:` instead of connecting
 Enter ([why](#webrtc-entry---rtc)). `--link`, `--site`, `--rtc` and `-v`
 still apply; `--out` and `--config` exclude each other, and `--dev` has its
 own rules. STATUS reports `"outbound"` and `"inbound"`.
+
+## WireGuard loop (`--wg-key`)
+
+LocalDevVPN loops a device's traffic to `10.7.0.1` back to the device
+itself, with source and destination swapped: the device's own services
+(lockdownd, its pairing and tunnel listeners) then see a connection from
+`10.7.0.1`, not from the device, and the relay reaches them there.
+`--wg-key` does the same for the WireGuard app, so LocalDevVPN isn't needed:
+
+```sh
+wispproxy --wg-genkey                       # prints a private key and its public key
+wispproxy --in self --wg-key <private key>  # answers WireGuard on UDP 127.0.0.1:51820
+```
+
+In the WireGuard app, make a tunnel (Create from scratch): any address but
+`10.7.0.1` (say `10.7.0.2/32`), and a peer with the public key the proxy
+logs, endpoint `127.0.0.1:51820`, allowed IPs `10.7.0.1/32`.
+
+- It is a minimal WireGuard peer (`wgloop/`): it answers handshakes and
+  sends every data packet back to where it came from with its IPv4 or IPv6
+  source and destination swapped (the checksums are sums over both, so they
+  stay right). It never starts a handshake. Left out: cookies (no under-load
+  mode), replay windows, handshake timestamp checks and preshared keys.
+- `--wg-peer <public key>` answers only that key (the WireGuard app's);
+  without it any key is answered, and each peer only ever gets its own
+  packets back.
+- `--wg-listen <addr>` (default `127.0.0.1:51820`): `:51820` lets a
+  WireGuard client on another host use the loop too (its packets go back to
+  it over the network).
+- `--wg-key` adds the loop to whatever else the proxy serves; it serves
+  nothing else by itself.
 
 ## Relay information: PEERS and STATUS
 
@@ -838,11 +870,14 @@ the extension listed in the client's INFO, they are ignored.
 - Traffic through the proxy is whatever the page sends; for Sideinstall Web it
   is end-to-end encrypted (TLS to Apple, encrypted device pairing).
 
-## Swift relay
+## Swift and Python relays
 
-`swift/` holds a relay in Swift, written against the same contract
-([`docs/sockets.md`](docs/sockets.md)); see
-[`swift/README.md`](swift/README.md).
+`swift/` holds a relay in Swift for an iPad (Swift Playgrounds), written
+against the same contract ([`docs/sockets.md`](docs/sockets.md)); see
+[`swift/README.md`](swift/README.md). `python/` holds its port to Python
+for a-Shell on an iPhone; see [`python/README.md`](python/README.md). Both
+run the [WireGuard loop](#wireguard-loop---wg-key) too, so a device needs
+only the WireGuard app to install onto itself.
 
 ## Development
 
@@ -888,13 +923,15 @@ config/          config file, allow rules, built-in templates
 server/          WebSocket endpoint, Wisp sessions and streams, socket extension, PEERS and STATUS, dial policy and routing, /api/status
 rtc/             WebRTC entry (--rtc): a socket per address, STUN, DTLS, SCTP and data channels, state file, link and QR code
 netif/           this host's interfaces and addresses, and the LAN rule
+wgloop/          the WireGuard loop (--wg-key)
 mdns/            one-shot mDNS browse of the LAN, for PEERS with --lan
 wisp/            Wisp packet encoding
 templates/       the built-in templates' sources
 deploy/          systemd unit
 interop/         test against the TypeScript client
 rust/            relay-config, the Rust crate config/ is a port of
-swift/           the Swift relay
+swift/           the Swift relay (an iPad's)
+python/          the Python relay (a-Shell on an iPhone)
 scripts/         build.sh: the release assets
 install.sh       the installer (relay.sh on the site)
 ```

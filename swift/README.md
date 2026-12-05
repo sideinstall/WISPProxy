@@ -37,6 +37,7 @@ The settings at the top of the file:
 | `chosenInbound` | `.lan` | whom it serves (its WebRTC checks, and connections to the page's listeners): `.thisDevice` (this iPad: loopback, its own addresses, and 10.7.0.1), `.lan` (any local address, and the networks this device's own interfaces are on, so a LAN with public addresses works too), or `.cidrs(["192.168.1.0/24"])` |
 | `chosenICE` | `nil` | the link's password: `.random` (new on every run) or `.fixed` (kept in this app's UserDefaults, so the link keeps working); `nil` is `.fixed` for `.thisDevice`, `.random` otherwise |
 | `chosenPort` | `50891` | the UDP port the page connects to |
+| `chosenWireGuard` | `nil` | the [WireGuard loop](#the-wireguard-loop), in place of LocalDevVPN: `true`, `false`, or `nil`, which is on for `.thisDevice` |
 
 The same settings as [WISPProxy's](../README.md#sideinstall-web-relay---out---in---ice)
 `--out`, `--in` and `--ice`, with the same STATUS `outbound` and `inbound`.
@@ -78,12 +79,14 @@ relay's address and the page's) and picks the device's address:
 - **Onto this iPad** (`.thisDevice`; the page runs in Safari on the same
   iPad). A device's
   services take connections from outside only, so the relay reaches the
-  iPad through [LocalDevVPN](https://apps.apple.com/app/id6755608044),
-  which loops `10.7.0.1` back to the device through its tunnel; `.sign`'s
+  iPad through a VPN tunnel that loops `10.7.0.1` back to the device: the
+  relay's own [WireGuard loop](#the-wireguard-loop) with the WireGuard app
+  (on by default here), or
+  [LocalDevVPN](https://apps.apple.com/app/id6755608044). `.sign`'s
   rule covers it (a private address, ports 49152-65535). The link lists
   `10.7.0.1` first and keeps its password (`.fixed`), so Safari's saved
-  connection keeps working on every network while LocalDevVPN is
-  connected: no QR code, no copying the next time. Connect LocalDevVPN on
+  connection keeps working on every network while the tunnel is
+  connected: no QR code, no copying the next time. Turn the tunnel on on
   the iPad, and keep Swift Playgrounds and Safari side by side (Split
   View): a playground in the background is suspended. Pair through the
   relay first ("Direct" in the page: it announces by unicast to the iPad
@@ -93,6 +96,30 @@ relay's address and the page's) and picks the device's address:
   on the iPhone): the
   page reaches the iPhone at the Wi-Fi address the relay sees it come from;
   no VPN on either. The iPad stays on Swift Playgrounds meanwhile.
+
+### The WireGuard loop
+
+In place of LocalDevVPN, the relay can be the other end of a WireGuard
+tunnel itself: a minimal WireGuard peer on UDP `127.0.0.1:51820`, on a
+thread and socket of its own, that answers handshakes and sends every
+packet back with its IPv4 or IPv6 source and destination swapped (the
+checksums are sums over both, so they stay right). The relay's connection
+to `10.7.0.1` goes into the WireGuard app's tunnel, comes back swapped, and
+reaches the iPad's own listener as if from `10.7.0.1`. It is WISPProxy's
+[`--wg-key`](../README.md#wireguard-loop---wg-key), with the same
+limits: it never starts a handshake, and leaves out cookies, replay
+windows, timestamp checks and preshared keys.
+
+- On by default for `.thisDevice` (`chosenWireGuard`). Its key and the
+  WireGuard app's are made once and kept in this app's UserDefaults.
+- Once: under the link, **Share to WireGuard** hands the app its config
+  (`wgloop.conf`: `Address = 10.7.0.2/32`, the loop's public key,
+  `Endpoint = 127.0.0.1:51820`, `AllowedIPs = 10.7.0.1/32`); or Save to
+  Files and import it in WireGuard (+ › Create from file or archive).
+  Then turn that tunnel on whenever the page installs.
+- On a Mac, `--wg-key <private key>` turns it on (`--wg-peer` answers one
+  public key only, `--wg-listen` moves it), for testing with a WireGuard
+  client there.
 
 The relay's work is native here (DTLS with CryptoKit's AES-GCM), so it is
 much faster than WISPProxy's 32-bit build running in iSH on an iPhone,
@@ -126,8 +153,10 @@ Swift Playgrounds on an iPad, nor used from a real Safari on a real iPhone.
   of its QU query (the page sends one every second). That needs only Local
   Network access: no Bonjour, no multicast entitlement.
 - **Installing onto this iPad**: reaching the iPad's own services at
-  10.7.0.1 through LocalDevVPN, and Split View keeping the playground
-  running while Safari is in front, are untested.
+  10.7.0.1 through LocalDevVPN or the WireGuard loop, and Split View
+  keeping the playground running while Safari is in front, are untested.
+  The loop itself works with wireguard-go (the WireGuard apps' engine) on
+  a Mac: a connection to 10.7.0.1 comes back to its sender, 50 MB intact.
 - **Foreground**: the relay stops when Swift Playgrounds leaves the
   foreground or the iPad locks.
 - **Camera** (Scan answer): asked for only when you tap the button. A

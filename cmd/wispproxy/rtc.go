@@ -466,7 +466,7 @@ func (e *rtcEntry) printLink() {
 		what = "WebRTC link, with the addresses this host has now"
 	}
 	if e.onDevice {
-		note := "It works from this device: at " + onDeviceAddr + " while LocalDevVPN is connected, otherwise at its Wi-Fi address."
+		note := "It works from this device: at " + onDeviceAddr + " while LocalDevVPN (or a WireGuard tunnel to --wg-key) is connected, otherwise at its Wi-Fi address."
 		if e.from.selfOnly() {
 			note += " Other devices can't use it (--in self); --in lan lets the LAN in."
 		}

@@ -822,7 +822,8 @@ func TestSwiftRelayPairing(t *testing.T) {
 	p.handshake()
 
 	st := p.status()
-	if st["name"] != "wisp-relay-swift" || st["outbound"] != "pair" || st["connections"] != 1.0 {
+	// The Python relay (python/wisp-relay.py, through SWIFT_RELAY_BIN) runs these tests too.
+	if (st["name"] != "wisp-relay-swift" && st["name"] != "wisp-relay-python") || st["outbound"] != "pair" || st["connections"] != 1.0 {
 		t.Errorf("STATUS %v", st)
 	}
 	if rtc, _ := st["rtc"].(map[string]any); rtc == nil || rtc["port"] != float64(r.port) {

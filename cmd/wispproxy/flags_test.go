@@ -204,3 +204,35 @@ func TestFromZoneIdentifier(t *testing.T) {
 		}
 	}
 }
+
+// --wg-key turns the WireGuard loop on; --wg-peer and --wg-listen need it.
+func TestWGFlags(t *testing.T) {
+	const (
+		key  = "yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk="
+		pub  = "HIgo9xNzJMWLKASShiTqIybxZ0U3wGLiUeJ1PKf8ykw=" // key's own
+		peer = "xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg="
+	)
+	f, err := parse(t)
+	if err != nil || f.wgKey != "" || f.wgListen != defaultWGListen {
+		t.Errorf("bare: %v %q %q", err, f.wgKey, f.wgListen)
+	}
+	f, err = parse(t, "--in", "self", "--wg-key", key)
+	if err != nil || f.wgPrivate.String() != key || f.wgPeerKey != nil || !f.rtcOnly {
+		t.Errorf("--wg-key: %v %+v", err, f)
+	}
+	f, err = parse(t, "--wg-key", key, "--wg-peer", peer, "--wg-listen", ":51820")
+	if err != nil || f.wgPeerKey == nil || f.wgPeerKey.String() != peer || f.wgListen != ":51820" {
+		t.Errorf("--wg-peer: %v %+v", err, f)
+	}
+	for _, args := range [][]string{
+		{"--wg-peer", peer},
+		{"--wg-listen", ":51820"},
+		{"--wg-key", "nope"},
+		{"--wg-key", key, "--wg-peer", "nope"},
+		{"--wg-key", key, "--wg-peer", pub},
+	} {
+		if _, err := parse(t, args...); err == nil {
+			t.Errorf("%v: no error", args)
+		}
+	}
+}
