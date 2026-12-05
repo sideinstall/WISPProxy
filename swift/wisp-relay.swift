@@ -94,6 +94,11 @@ let chosenPort: UInt16 = 50891
 /// this app's settings); share its config to the WireGuard app once (the
 /// button under the link). nil: on for `.thisDevice`, off otherwise.
 let chosenWireGuard: Bool? = nil
+/// The IPA storage: a folder the page keeps IPAs in, so it reinstalls an
+/// app without the file being picked again (WebDAV the page reaches through
+/// this relay; nothing listens for it). nil: on in Swift Playgrounds (this
+/// playground's Documents/Sideinstall), off otherwise.
+let chosenStorage: Bool? = nil
 
 // MARK: - Basics
 
@@ -131,6 +136,13 @@ let connectTimeout = 2.0 // seconds
 let maxPages = 32
 let readChunk = 32 * 1024 // largest DATA payload sent to the page
 
+/// Where a page finds the IPA storage: the relay serves it over the
+/// stream itself. ".invalid" never resolves, so the name means nothing else.
+let storageHost = "storage.sideinstall.invalid"
+let storagePort: UInt16 = 80
+let storageHeadMax = 64 * 1024 // a request's head
+let storageBodyMax = 1 << 20 // a request's body, but a PUT's
+
 struct Options {
     var outbound = chosenOutbound
     var inbound = chosenInbound
@@ -144,6 +156,22 @@ struct Options {
     var wgKey: String?
     var wgPeer: String?
     var wgListen = "127.0.0.1:51820"
+    var storage = chosenStorage
+    var storeDir: String?
+
+    /// The folder the page keeps IPAs in, or nil. A relay that only pairs
+    /// installs nothing.
+    var storageFolder: String? {
+        guard outbound != .pair else { return nil }
+        if let storeDir { return URL(fileURLWithPath: (storeDir as NSString).expandingTildeInPath).standardizedFileURL.path }
+        #if canImport(PlaygroundSupport)
+        let on = storage ?? true
+        #else
+        let on = storage ?? false
+        #endif
+        guard on, let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
+        return docs.appendingPathComponent("Sideinstall").path
+    }
 
     /// The WireGuard loop: as chosen, else with --wg-key, else (in a
     /// playground) for this device alone.
@@ -186,6 +214,9 @@ development and testing.
                     this device at 10.7.0.1
   --wg-peer KEY     with --wg-key, answer only this public key (the WireGuard app's)
   --wg-listen ADDR  IPv4 address and UDP port for --wg-key (default 127.0.0.1:51820)
+  --store DIR       keep the page's IPAs in DIR, so it reinstalls an app without the file being
+                    picked again (in Swift Playgrounds: its Documents/Sideinstall)
+  --no-store        keep no IPAs
   -v, --verbose     log every stream
   -h, --help        this help
 
@@ -248,6 +279,12 @@ func parseOptions() -> Options {
             let v = value(arg)
             guard splitIPv4Port(v) != nil else { bad("--wg-listen takes an IPv4 address and port, like 127.0.0.1:51820") }
             o.wgListen = v
+        case "--store":
+            o.storeDir = value(arg)
+            o.storage = true
+        case "--no-store":
+            o.storeDir = nil
+            o.storage = false
         case "-v", "--verbose": o.verbose = true
         case "-h", "--help":
             print(usage)
@@ -257,6 +294,9 @@ func parseOptions() -> Options {
     }
     if o.wgKey == nil && (o.wgPeer != nil || o.wgListen != "127.0.0.1:51820") {
         bad("--wg-peer and --wg-listen go with --wg-key")
+    }
+    if o.storeDir != nil && o.outbound == .pair {
+        bad("--store: a relay that only pairs (--out pair) installs nothing")
     }
     #endif
     return o
@@ -2340,6 +2380,13 @@ final class WispSession: @unchecked Sendable {
         if type == Wisp.udpSocket && udpSockets >= maxUdpSockets { return refuse(id, target, Reason.throttled, "\(maxUdpSockets) UDP sockets open") }
         if !allowNewStream() { return refuse(id, target, Reason.throttled, "too many new streams per second") }
         switch type {
+        case Wisp.tcp where host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")) == storageHost:
+            guard storageDir != nil, port == storagePort else {
+                return refuse(id, target, Reason.blocked, "this relay keeps no IPAs (--store)")
+            }
+            let st = StorageStream(id: id, session: self, target: target)
+            adopt(st)
+            st.start()
         case Wisp.tcp:
             switch dialPlan(host, port) {
             case .invalid(let why): refuse(id, target, Reason.invalid, why)
@@ -2623,6 +2670,320 @@ final class TcpStream: WispStream, @unchecked Sendable {
     }
 
     deinit { conn?.cancel() }
+}
+
+
+// MARK: - The IPA storage (--store)
+
+/// The folder, once main made it; nil: no storage.
+nonisolated(unsafe) var storageDir: String?
+let storageAllow = "OPTIONS, PROPFIND, GET, HEAD, PUT, DELETE, MKCOL"
+let storageReasons: [Int: String] = [
+    200: "OK", 201: "Created", 204: "No Content", 207: "Multi-Status", 400: "Bad Request", 403: "Forbidden",
+    404: "Not Found", 405: "Method Not Allowed", 409: "Conflict", 411: "Length Required", 413: "Payload Too Large",
+    431: "Request Header Fields Too Large", 500: "Internal Server Error",
+]
+let storageHrefAllowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+
+/// A request path's file under the storage folder, or nil for names that
+/// start with a dot (the relay's own files, uploads in progress), "..",
+/// or a NUL.
+func storageTarget(_ raw: String) -> (full: String, parts: [String])? {
+    guard let dir = storageDir else { return nil }
+    let path = String(raw.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+    guard let decoded = path.removingPercentEncoding else { return nil }
+    let parts = decoded.split(separator: "/").map(String.init).filter { $0 != "." }
+    if parts.contains(where: { $0.hasPrefix(".") || $0.contains("\0") || $0.contains("\\") }) { return nil }
+    return (parts.reduce(URL(fileURLWithPath: dir)) { $0.appendingPathComponent($1) }.path, parts)
+}
+
+func httpDate(_ d: Date) -> String {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.timeZone = TimeZone(identifier: "GMT")
+    f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+    return f.string(from: d)
+}
+
+func xmlEscape(_ s: String) -> String {
+    s.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;")
+}
+
+func isFolder(_ path: String) -> Bool {
+    var dir: ObjCBool = false
+    return FileManager.default.fileExists(atPath: path, isDirectory: &dir) && dir.boolValue
+}
+
+/// One PROPFIND <response>, or nil if it's gone.
+func storageEntry(_ parts: [String], _ full: String) -> String? {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: full) else { return nil }
+    let folder = (attrs[.type] as? FileAttributeType) == .typeDirectory
+    let href = "/" + parts.map { $0.addingPercentEncoding(withAllowedCharacters: storageHrefAllowed) ?? $0 }.joined(separator: "/")
+        + (folder && !parts.isEmpty ? "/" : "")
+    var props = ["<D:displayname>\(xmlEscape(parts.last ?? ""))</D:displayname>"]
+    if let m = attrs[.modificationDate] as? Date { props.append("<D:getlastmodified>\(httpDate(m))</D:getlastmodified>") }
+    if folder {
+        props.append("<D:resourcetype><D:collection/></D:resourcetype>")
+    } else {
+        props += ["<D:resourcetype/>", "<D:getcontentlength>\((attrs[.size] as? NSNumber)?.intValue ?? 0)</D:getcontentlength>",
+                  "<D:getcontenttype>application/octet-stream</D:getcontenttype>"]
+    }
+    return "<D:response><D:href>\(xmlEscape(href))</D:href><D:propstat><D:prop>\(props.joined())</D:prop>"
+        + "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+}
+
+func errnoText() -> String { String(cString: strerror(errno)) }
+
+/// A stream to the IPA storage: one HTTP/1.1 request (WebDAV's OPTIONS,
+/// PROPFIND, GET, HEAD, PUT, DELETE, MKCOL), answered by the relay itself,
+/// then the stream closes. A PUT goes to a temporary file that takes the
+/// name only once it is whole.
+final class StorageStream: WispStream, @unchecked Sendable {
+    var head = Bytes()
+    var method: String?
+    var path = ""
+    var headers: [String: String] = [:]
+    var length = 0 // the body's, from Content-Length
+    var received = 0
+    var body = Bytes() // a body that isn't a PUT's
+    var upload: (handle: FileHandle, tmp: String, full: String)?
+    var sending: FileHandle?
+    var sinceContinue = 0
+    var answered = false
+
+    func start() {
+        // Wisp v2's stream-open confirmation: there's nothing to dial.
+        session.send(wispContinue(id, wispBuffer))
+        vlog("\(session.name): stream \(id) \(target): open")
+    }
+
+    override func onData(_ payload: Bytes) {
+        guard !ended, !clientClosed, !answered else { return }
+        sinceContinue += 1
+        if sinceContinue >= max(1, Int(wispBuffer) / 2) {
+            sinceContinue = 0
+            session.send(wispContinue(id, wispBuffer))
+        }
+        var data = payload
+        if method == nil {
+            let from = max(0, head.count - 3)
+            head += payload
+            guard let end = headEnd(from: from) else {
+                if head.count > storageHeadMax { answer(431) }
+                return
+            }
+            data = Array(head[(end + 4)...])
+            guard parseHead(Array(head[..<end])) else { return }
+        }
+        takeBody(data)
+    }
+
+    func headEnd(from: Int) -> Int? {
+        guard head.count >= 4 else { return nil }
+        var i = from
+        while i + 3 < head.count {
+            if head[i] == 13 && head[i + 1] == 10 && head[i + 2] == 13 && head[i + 3] == 10 { return i }
+            i += 1
+        }
+        return nil
+    }
+
+    func parseHead(_ raw: Bytes) -> Bool {
+        let lines = (String(bytes: raw, encoding: .isoLatin1) ?? "").components(separatedBy: "\r\n")
+        let first = lines[0].split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+        guard first.count == 3, first[2].hasPrefix("HTTP/1.") else {
+            answer(400)
+            return false
+        }
+        method = first[0]
+        path = first[1]
+        for line in lines.dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else {
+                answer(400)
+                return false
+            }
+            headers[line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()] = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+        }
+        if (headers["transfer-encoding"] ?? "").lowercased().contains("chunked") {
+            answer(411)
+            return false
+        }
+        guard let n = Int(headers["content-length"] ?? "0"), n >= 0 else {
+            answer(400)
+            return false
+        }
+        length = n
+        if method != "PUT" && length > storageBodyMax {
+            answer(413)
+            return false
+        }
+        if method == "PUT" && !openUpload() { return false }
+        if length == 0 { handle() }
+        return true
+    }
+
+    func takeBody(_ data: Bytes) {
+        guard !data.isEmpty, !answered else { return }
+        let piece = data.prefix(length - received)
+        received += piece.count
+        if let upload {
+            do {
+                try upload.handle.write(contentsOf: Data(piece))
+            } catch {
+                dropUpload()
+                return answer(500, "\(error.localizedDescription)")
+            }
+        } else {
+            body += piece
+        }
+        if received >= length { handle() }
+    }
+
+    func openUpload() -> Bool {
+        guard let (full, parts) = storageTarget(path) else {
+            answer(403)
+            return false
+        }
+        if parts.isEmpty || path.hasSuffix("/") || isFolder(full) {
+            answer(405)
+            return false
+        }
+        let parent = (full as NSString).deletingLastPathComponent
+        guard isFolder(parent) else {
+            answer(409)
+            return false
+        }
+        let tmp = (parent as NSString).appendingPathComponent(".put-" + randomBytes(6).map { String(format: "%02x", $0) }.joined())
+        guard FileManager.default.createFile(atPath: tmp, contents: nil), let h = FileHandle(forWritingAtPath: tmp) else {
+            answer(500, "can't make \(tmp)")
+            return false
+        }
+        upload = (h, tmp, full)
+        return true
+    }
+
+    func dropUpload() {
+        guard let u = upload else { return }
+        upload = nil
+        try? u.handle.close()
+        try? FileManager.default.removeItem(atPath: u.tmp)
+    }
+
+    func handle() {
+        let m = method ?? ""
+        if m == "PUT", let u = upload {
+            upload = nil
+            let existed = FileManager.default.fileExists(atPath: u.full)
+            try? u.handle.close()
+            if rename(u.tmp, u.full) != 0 {
+                let why = errnoText()
+                try? FileManager.default.removeItem(atPath: u.tmp)
+                return answer(500, why)
+            }
+            return answer(existed ? 204 : 201)
+        }
+        if m == "OPTIONS" { return answer(200, extra: [("DAV", "1"), ("Allow", storageAllow)]) }
+        guard ["PROPFIND", "GET", "HEAD", "DELETE", "MKCOL"].contains(m) else { return answer(405, extra: [("Allow", storageAllow)]) }
+        guard let (full, parts) = storageTarget(path) else { return answer(403) }
+        let fm = FileManager.default
+        if m == "MKCOL" {
+            if fm.fileExists(atPath: full) { return answer(405) }
+            guard isFolder((full as NSString).deletingLastPathComponent) else { return answer(409) }
+            do { try fm.createDirectory(atPath: full, withIntermediateDirectories: false) } catch { return answer(500, error.localizedDescription) }
+            return answer(201)
+        }
+        guard fm.fileExists(atPath: full) else { return answer(404) }
+        if m == "DELETE" {
+            guard !parts.isEmpty else { return answer(403) }
+            do { try fm.removeItem(atPath: full) } catch { return answer(500, error.localizedDescription) }
+            return answer(204)
+        }
+        if m == "PROPFIND" {
+            var entries = [storageEntry(parts, full)]
+            if isFolder(full) && headers["depth"] != "0" {
+                guard let names = try? fm.contentsOfDirectory(atPath: full) else { return answer(500, "can't list \(path)") }
+                entries += names.sorted().filter { !$0.hasPrefix(".") }.map { storageEntry(parts + [$0], (full as NSString).appendingPathComponent($0)) }
+            }
+            let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">"
+                + entries.compactMap { $0 }.joined() + "</D:multistatus>"
+            return answer(207, Bytes(xml.utf8), extra: [("Content-Type", "application/xml; charset=\"utf-8\"")])
+        }
+        if isFolder(full) { return answer(405) }
+        guard let attrs = try? fm.attributesOfItem(atPath: full), let f = FileHandle(forReadingAtPath: full) else {
+            return answer(500, "can't open \(path)")
+        }
+        let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
+        var extra = [("Content-Type", "application/octet-stream")]
+        if let d = attrs[.modificationDate] as? Date { extra.append(("Last-Modified", httpDate(d))) }
+        if m == "HEAD" {
+            try? f.close()
+            return answer(200, nil, extra: extra, length: size)
+        }
+        sending = f
+        answer(200, nil, extra: extra, length: size, keepOpen: true)
+        pump()
+    }
+
+    func answer(_ status: Int, _ text: String) { answer(status, Bytes((text + "\n").utf8)) }
+
+    /// Sends the answer's head (and a small body); closes the stream after
+    /// it unless a file follows (keepOpen).
+    func answer(_ status: Int, _ body: Bytes? = nil, extra: [(String, String)] = [], length: Int? = nil, keepOpen: Bool = false) {
+        guard !answered else { return }
+        answered = true
+        var body = body
+        if body == nil && length == nil && status >= 400 { body = Bytes("\(status) \(storageReasons[status] ?? "")\n".utf8) }
+        let size = length ?? body?.count ?? 0
+        let reason = storageReasons[status] ?? ""
+        let head = ["HTTP/1.1 \(status) \(reason)", "Content-Length: \(size)", "Connection: close"] + extra.map { "\($0.0): \($0.1)" }
+        if status >= 400 {
+            log("Storage: \(method ?? "?") \(path.isEmpty ? "?" : path) of \(session.name): \(status).")
+        } else {
+            vlog("\(session.name): storage \(method ?? "?") \(path): \(status)")
+        }
+        let all = Bytes((head.joined(separator: "\r\n") + "\r\n\r\n").utf8) + (body ?? [])
+        var i = 0
+        while i < all.count {
+            session.send(wispPacket(Wisp.data, id, Array(all[i..<min(i + readChunk, all.count)])))
+            i += readChunk
+        }
+        if !keepOpen { end(Reason.voluntary, notify: true) }
+    }
+
+    /// Sends the GET's file, pausing while the channel holds a megabyte.
+    func pump() {
+        while !ended, let f = sending {
+            if let peer = session.peer, peer.sctp.bufferedBytes >= 1 << 20 {
+                return session.whenWritable { [weak self] in self?.pump() }
+            }
+            let chunk: Data
+            do {
+                chunk = try f.read(upToCount: readChunk) ?? Data()
+            } catch {
+                log("Storage: reading \(path) for \(session.name): \(error.localizedDescription).")
+                return end(Reason.network, notify: true)
+            }
+            if chunk.isEmpty { return end(Reason.voluntary, notify: true) }
+            session.send(wispPacket(Wisp.data, id, Bytes(chunk)))
+        }
+    }
+
+    override func teardown() {
+        dropUpload()
+        try? sending?.close()
+        sending = nil
+    }
+}
+
+/// Makes the storage folder; without one the page keeps no IPAs here.
+func startStorage() {
+    guard let d = options.storageFolder else { return }
+    do {
+        try FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
+        storageDir = d
+    } catch {
+        say("Keeping no IPAs: can't make \(d): \(error.localizedDescription).")
+    }
 }
 
 /// A TCP listener (socket extension): its connections become streams.
@@ -3251,6 +3612,7 @@ struct StatusJSON: Encodable {
     let limits: Limits
     let uptime_secs: Int
     let session: Session?
+    let storage: Bool?
 }
 
 func encodeJSON<T: Encodable>(_ value: T) -> Bytes {
@@ -3292,7 +3654,8 @@ func statusJSON(for peer: RtcPeer?) -> Bytes {
         limits: .init(max_streams: maxStreams, max_new_streams_per_second: Int(maxNewStreamsPerSecond),
                       connect_timeout_ms: Int(connectTimeout * 1000), max_listeners: maxListeners, max_udp_sockets: maxUdpSockets),
         uptime_secs: Int(Date().timeIntervalSince(startTime)),
-        session: relayIP == nil && peerIP == nil ? nil : .init(relay_ip: relayIP, peer_ip: peerIP)))
+        session: relayIP == nil && peerIP == nil ? nil : .init(relay_ip: relayIP, peer_ip: peerIP),
+        storage: storageDir != nil ? true : nil))
 }
 
 // MARK: - The WireGuard loop
@@ -4121,7 +4484,8 @@ func showLink() {
     }
     let base = String(options.site.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
     let route = options.outbound == .pair ? "#/devices?pair&relay=" : "#/settings?relay="
-    let link = base + route + addrs.map { "\($0):\(options.port)" }.joined(separator: ",") + "&rtc=" + rtc.state.param
+    let store = storageDir != nil && options.outbound != .pair ? "&store=relay" : ""
+    let link = base + route + addrs.map { "\($0):\(options.port)" }.joined(separator: ",") + "&rtc=" + rtc.state.param + store
     // On this device alone there is nothing to scan the QR code with.
     let modules = options.inbound == .thisDevice ? nil : qrModules(link)
     say("")
@@ -4132,6 +4496,7 @@ func showLink() {
     if let modules { print(qrText(modules, color: isatty(1) != 0), terminator: "") }
     say(link)
     for s in steps() { say(s) }
+    if let storageDir { say("The page keeps its IPAs in \(storageDir), to reinstall apps without picking the file again.") }
     if options.outbound == .full { say("--out full: the page may connect anywhere through this relay. That is for debugging; don't leave it running.") }
     say(options.fixedICE
         ? "The link holds this relay's password and keeps working from run to run: share it only with your own devices."
@@ -4164,6 +4529,7 @@ func main() {
     rtc = server
     queue.async {
         server.start(ready: {
+            startStorage()
             showLink()
             if options.wgOn { startWireGuard() }
             log("Waiting for the page on UDP port \(options.port)…")

@@ -27,19 +27,23 @@ import asyncio
 import base64
 import ctypes
 import ctypes.util
+import email.utils
 import errno
 import hashlib
 import hmac
 import json
 import os
 import secrets
+import shutil
 import socket
 import struct
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import zlib
+from xml.sax.saxutils import escape as xml_escape
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes, serialization
@@ -64,6 +68,14 @@ CONNECT_TIMEOUT = 2.0  # seconds
 MAX_PAGES = 32
 READ_CHUNK = 32 * 1024  # largest DATA payload sent to the page
 
+# The IPA storage (--store): a page reaches it as WebDAV at
+# http://storage.sideinstall.invalid/ through its own session; the relay
+# serves it over the stream itself, with no socket. ".invalid" never resolves.
+STORAGE_HOST = "storage.sideinstall.invalid"
+STORAGE_PORT = 80
+STORAGE_HEAD_MAX = 64 * 1024  # a request's head
+STORAGE_BODY_MAX = 1 << 20  # a request's body, but a PUT's
+
 USAGE = """Usage: python3 wisp-relay.py [--out pair|sign|full] [--in self|lan|CIDRs] [--ice random|fixed] [options]
 
 A Wisp relay for Sideinstall Web that a page reaches over WebRTC, made for
@@ -85,6 +97,9 @@ browser.
   --wg-peer KEY     answer only this public key (the WireGuard app's); default any
   --wg-listen ADDR  IPv4 address and UDP port of the loop (default 127.0.0.1:51820)
   --no-wg           no WireGuard loop (use LocalDevVPN instead)
+  --store DIR       keep the page's IPAs in DIR, so it reinstalls an app without the file being
+                    picked again; in a-Shell ~/Documents/Sideinstall (the Files app shows it)
+  --no-store        keep no IPAs
   --no-browser      don't open the page in a-Shell's browser
   -v, --verbose     log every stream
   -h, --help        this help
@@ -115,6 +130,7 @@ class Options:
         self.wg_peer = None
         self.wg_listen = WG_LISTEN
         self.browser = True
+        self.store = None  # None: on in a-Shell; False: --no-store; else --store's folder
 
     @property
     def inbound_label(self):
@@ -130,6 +146,15 @@ class Options:
         if self.wg is not None:
             return self.wg
         return self.wg_key is not None or IN_ASHELL
+
+    @property
+    def store_dir(self):
+        """The folder the page keeps IPAs in, or None. A relay that only pairs installs nothing."""
+        if self.store is False or self.outbound == "pair":
+            return None
+        if self.store:
+            return os.path.abspath(os.path.expanduser(self.store))
+        return os.path.join(ashell_documents(), "Sideinstall") if IN_ASHELL else None
 
 
 def parse_options(argv):
@@ -199,6 +224,10 @@ def parse_options(argv):
             o.wg = False
         elif arg == "--no-browser":
             o.browser = False
+        elif arg == "--store":
+            o.store = value(arg)
+        elif arg == "--no-store":
+            o.store = False
         elif arg in ("-v", "--verbose"):
             o.verbose = True
         elif arg in ("-h", "--help"):
@@ -210,6 +239,8 @@ def parse_options(argv):
         o.inbound = "self" if IN_ASHELL else "lan"
     if o.wg is False and (o.wg_key or o.wg_peer):
         bad("--no-wg leaves no loop for --wg-key or --wg-peer")
+    if o.store and o.outbound == "pair":
+        bad("--store: a relay that only pairs (--out pair) installs nothing")
     return o
 
 
@@ -2546,7 +2577,13 @@ class WispSession:
             return self.refuse(sid, target, R_THROTTLED, "%d UDP sockets open" % MAX_UDP_SOCKETS)
         if not self.allow_new_stream():
             return self.refuse(sid, target, R_THROTTLED, "too many new streams per second")
-        if typ == S_TCP:
+        if typ == S_TCP and host.rstrip(".").lower() == STORAGE_HOST:
+            if storage_dir is None or port != STORAGE_PORT:
+                return self.refuse(sid, target, R_BLOCKED, "this relay keeps no IPAs (--store)")
+            st = StorageStream(sid, self, target)
+            self.adopt(st)
+            st.start()
+        elif typ == S_TCP:
             kind, what = dial_plan(host, port)
             if kind == "invalid":
                 return self.refuse(sid, target, R_INVALID, what)
@@ -2866,6 +2903,288 @@ class TcpStream(WispStream):
         if self.proto is not None and self.proto.transport is not None and not self.proto.transport.is_closing():
             self.proto.transport.abort()
         self.pending = []
+
+
+# --- The IPA storage (--store) -----------------------------------------------------------------
+
+storage_dir = None  # the folder, once main_async made it; None: no storage
+STORAGE_ALLOW = "OPTIONS, PROPFIND, GET, HEAD, PUT, DELETE, MKCOL"
+STORAGE_REASONS = {200: "OK", 201: "Created", 204: "No Content", 207: "Multi-Status", 400: "Bad Request",
+                   403: "Forbidden", 404: "Not Found", 405: "Method Not Allowed", 409: "Conflict",
+                   411: "Length Required", 413: "Payload Too Large", 431: "Request Header Fields Too Large",
+                   500: "Internal Server Error", 501: "Not Implemented"}
+
+
+def storage_target(raw):
+    """A request path's file under the storage folder: (path, its parts), or
+    None for names that start with a dot (the relay's own files, uploads in
+    progress), "..", or a NUL."""
+    path = urllib.parse.unquote(raw.split("?", 1)[0].split("#", 1)[0])
+    parts = [p for p in path.split("/") if p not in ("", ".")]
+    if any(p.startswith(".") or "\0" in p or "\\" in p for p in parts):
+        return None
+    return os.path.join(storage_dir, *parts), parts
+
+
+def storage_entry(parts, full):
+    """One PROPFIND <response>, or None if it's gone."""
+    try:
+        st = os.stat(full)
+    except OSError:
+        return None
+    folder = os.path.isdir(full)
+    href = "/" + "/".join(urllib.parse.quote(p) for p in parts) + ("/" if folder and parts else "")
+    props = ["<D:displayname>%s</D:displayname>" % xml_escape(parts[-1] if parts else ""),
+             "<D:getlastmodified>%s</D:getlastmodified>" % email.utils.formatdate(st.st_mtime, usegmt=True)]
+    if folder:
+        props.append("<D:resourcetype><D:collection/></D:resourcetype>")
+    else:
+        props += ["<D:resourcetype/>", "<D:getcontentlength>%d</D:getcontentlength>" % st.st_size,
+                  "<D:getcontenttype>application/octet-stream</D:getcontenttype>"]
+    return ("<D:response><D:href>%s</D:href><D:propstat><D:prop>%s</D:prop>"
+            "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>" % (xml_escape(href), "".join(props)))
+
+
+class StorageStream(WispStream):
+    """A stream to the IPA storage: one HTTP/1.1 request (WebDAV's OPTIONS,
+    PROPFIND, GET, HEAD, PUT, DELETE, MKCOL), answered by the relay itself,
+    then the stream closes. A PUT goes to a temporary file that takes the
+    name only once it is whole."""
+
+    def __init__(self, sid, session, target):
+        super().__init__(sid, session, target)
+        self.head = bytearray()
+        self.method = self.path = None
+        self.length = 0  # the body's, from Content-Length
+        self.received = 0
+        self.body = bytearray()  # a body that isn't a PUT's
+        self.upload = None  # (file, temporary path, target path) of a PUT
+        self.sending = None  # a GET's open file
+        self.since_continue = 0
+        self.answered = False
+
+    def start(self):
+        # Wisp v2's stream-open confirmation: there's nothing to dial.
+        self.session.send(wisp_continue(self.id, WISP_BUFFER))
+        vlog("%s: stream %d %s: open" % (self.session.name, self.id, self.target))
+
+    def on_data(self, payload):
+        if self.ended or self.client_closed or self.answered:
+            return
+        self.since_continue += 1
+        if self.since_continue >= max(1, WISP_BUFFER // 2):
+            self.since_continue = 0
+            self.session.send(wisp_continue(self.id, WISP_BUFFER))
+        if self.method is None:
+            self.head += payload
+            end = self.head.find(b"\r\n\r\n")
+            if end < 0:
+                if len(self.head) > STORAGE_HEAD_MAX:
+                    self.answer(431)
+                return
+            rest = bytes(self.head[end + 4:])
+            if not self.parse_head(bytes(self.head[:end])):
+                return
+            payload = rest
+        self.take_body(payload)
+
+    def parse_head(self, raw):
+        lines = raw.decode("latin-1").split("\r\n")
+        parts = lines[0].split(" ")
+        if len(parts) != 3 or not parts[2].startswith("HTTP/1."):
+            self.answer(400)
+            return False
+        self.method, self.path = parts[0], parts[1]
+        headers = {}
+        for line in lines[1:]:
+            name, sep, value = line.partition(":")
+            if not sep:
+                self.answer(400)
+                return False
+            headers[name.strip().lower()] = value.strip()
+        self.headers = headers
+        if "chunked" in headers.get("transfer-encoding", "").lower():
+            self.answer(411)
+            return False
+        length = headers.get("content-length", "0")
+        if not length.isdigit():
+            self.answer(400)
+            return False
+        self.length = int(length)
+        if self.method != "PUT" and self.length > STORAGE_BODY_MAX:
+            self.answer(413)
+            return False
+        if self.method == "PUT" and not self.open_upload():
+            return False
+        if self.length == 0:
+            self.handle()
+        return True
+
+    def take_body(self, data):
+        if not data or self.answered:
+            return
+        data = data[:self.length - self.received]
+        self.received += len(data)
+        if self.upload is not None:
+            try:
+                self.upload[0].write(data)
+            except OSError as e:
+                self.drop_upload()
+                return self.answer(500, error_text(e))
+        else:
+            self.body += data
+        if self.received >= self.length:
+            self.handle()
+
+    def open_upload(self):
+        found = storage_target(self.path)
+        if found is None:
+            self.answer(403)
+            return False
+        full, parts = found
+        if not parts or self.path.endswith("/") or os.path.isdir(full):
+            self.answer(405)
+            return False
+        if not os.path.isdir(os.path.dirname(full)):
+            self.answer(409)
+            return False
+        tmp = os.path.join(os.path.dirname(full), ".put-" + secrets.token_hex(6))
+        try:
+            self.upload = (open(tmp, "xb"), tmp, full)
+        except OSError as e:
+            self.answer(500, error_text(e))
+            return False
+        return True
+
+    def drop_upload(self):
+        if self.upload is not None:
+            f, tmp, _ = self.upload
+            self.upload = None
+            try:
+                f.close()
+                os.remove(tmp)
+            except OSError:
+                pass
+
+    def handle(self):
+        m = self.method
+        if m == "PUT":
+            f, tmp, full = self.upload
+            self.upload = None
+            existed = os.path.exists(full)
+            try:
+                f.close()
+                os.replace(tmp, full)
+            except OSError as e:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                return self.answer(500, error_text(e))
+            return self.answer(204 if existed else 201)
+        if m == "OPTIONS":
+            return self.answer(200, extra=[("DAV", "1"), ("Allow", STORAGE_ALLOW)])
+        if m not in ("PROPFIND", "GET", "HEAD", "DELETE", "MKCOL"):
+            return self.answer(405, extra=[("Allow", STORAGE_ALLOW)])
+        found = storage_target(self.path)
+        if found is None:
+            return self.answer(403)
+        full, parts = found
+        if m == "MKCOL":
+            if os.path.exists(full):
+                return self.answer(405)
+            if not os.path.isdir(os.path.dirname(full)):
+                return self.answer(409)
+            try:
+                os.mkdir(full)
+            except OSError as e:
+                return self.answer(500, error_text(e))
+            return self.answer(201)
+        if not os.path.exists(full):
+            return self.answer(404)
+        if m == "DELETE":
+            if not parts:
+                return self.answer(403)
+            try:
+                if os.path.isdir(full):
+                    shutil.rmtree(full)
+                else:
+                    os.remove(full)
+            except OSError as e:
+                return self.answer(500, error_text(e))
+            return self.answer(204)
+        if m == "PROPFIND":
+            entries = [storage_entry(parts, full)]
+            if os.path.isdir(full) and self.headers.get("depth", "1") != "0":
+                try:
+                    names = sorted(os.listdir(full))
+                except OSError as e:
+                    return self.answer(500, error_text(e))
+                entries += [storage_entry(parts + [n], os.path.join(full, n)) for n in names if not n.startswith(".")]
+            xml = ('<?xml version="1.0" encoding="utf-8"?>\n<D:multistatus xmlns:D="DAV:">%s</D:multistatus>'
+                   % "".join(e for e in entries if e))
+            return self.answer(207, xml.encode(), [("Content-Type", 'application/xml; charset="utf-8"')])
+        if os.path.isdir(full):
+            return self.answer(405)
+        try:
+            f = open(full, "rb")
+            size = os.fstat(f.fileno()).st_size
+            mtime = os.fstat(f.fileno()).st_mtime
+        except OSError as e:
+            return self.answer(500, error_text(e))
+        extra = [("Content-Type", "application/octet-stream"),
+                 ("Last-Modified", email.utils.formatdate(mtime, usegmt=True))]
+        if m == "HEAD":
+            f.close()
+            return self.answer(200, None, extra, length=size)
+        self.sending = f
+        self.answer(200, None, extra, length=size, keep_open=True)
+        self.pump()
+
+    def answer(self, status, body=None, extra=(), length=None, keep_open=False):
+        """Sends the answer's head (and a small body); closes the stream
+        after it unless a file follows (keep_open)."""
+        if self.answered:
+            return
+        self.answered = True
+        if isinstance(body, str):
+            body = (body + "\n").encode()
+        if body is None and length is None and status >= 400:
+            body = ("%d %s\n" % (status, STORAGE_REASONS.get(status, ""))).encode()
+        size = length if length is not None else len(body or b"")
+        head = ["HTTP/1.1 %d %s" % (status, STORAGE_REASONS.get(status, "")), "Content-Length: %d" % size,
+                "Connection: close"] + ["%s: %s" % kv for kv in extra]
+        if status >= 400:
+            log("Storage: %s %s of %s: %d." % (self.method or "?", self.path or "?", self.session.name, status))
+        else:
+            vlog("%s: storage %s %s: %d" % (self.session.name, self.method, self.path, status))
+        self.send_bytes(("\r\n".join(head) + "\r\n\r\n").encode() + (body or b""))
+        if not keep_open:
+            self.end(R_VOLUNTARY, notify=True)
+
+    def send_bytes(self, data):
+        for i in range(0, len(data), READ_CHUNK):
+            self.session.send(wisp_packet(T_DATA, self.id, data[i:i + READ_CHUNK]))
+
+    def pump(self):
+        """Sends the GET's file, pausing while the channel holds a megabyte."""
+        while not self.ended and self.sending is not None:
+            if self.session.peer.sctp.buffered_bytes >= 1 << 20:
+                return self.session.when_writable(self.pump)
+            try:
+                chunk = self.sending.read(READ_CHUNK)
+            except OSError as e:
+                log("Storage: reading %s for %s: %s." % (self.path, self.session.name, error_text(e)))
+                return self.end(R_NETWORK, notify=True)
+            if not chunk:
+                return self.end(R_VOLUNTARY, notify=True)
+            self.session.send(wisp_packet(T_DATA, self.id, chunk))
+
+    def teardown(self):
+        self.drop_upload()
+        if self.sending is not None:
+            self.sending.close()
+            self.sending = None
 
 
 class ListenerStream(WispStream):
@@ -3293,6 +3612,7 @@ def status_json(peer):
                    "connect_timeout_ms": int(CONNECT_TIMEOUT * 1000), "max_listeners": MAX_LISTENERS,
                    "max_udp_sockets": MAX_UDP_SOCKETS},
         "uptime_secs": int(time.monotonic() - START),
+        "storage": True if storage_dir else None,
         "session": None if relay_ip is None and peer_ip is None else {"relay_ip": relay_ip, "peer_ip": peer_ip},
     })
 
@@ -3597,12 +3917,17 @@ def show_link():
     base = options.site.split("#", 1)[0]
     route = "#/devices?pair&relay=" if options.outbound == "pair" else "#/settings?relay="
     relay = ",".join("%s:%d" % (a, options.port) for a in addrs)
-    link = base + route + relay + "&rtc=" + rtc.state.param
+    store = "&store=relay" if storage_dir and options.outbound != "pair" else ""
+    link = base + route + relay + "&rtc=" + rtc.state.param + store
     say("")
     say(profile_title())
     say(link)
     for s in steps():
         say(s)
+    if storage_dir:
+        where = (" (in the Files app: On My iPhone › %s › %s)" % (APP_NAME, os.path.relpath(storage_dir, ashell_documents()))
+                 if IN_ASHELL and storage_dir.startswith(ashell_documents() + os.sep) else "")
+        say("The page keeps its IPAs in %s%s, to reinstall apps without picking the file again." % (storage_dir, where))
     if options.outbound == "full":
         say("--out full: the page may connect anywhere through this relay. That is for debugging; don't leave it running.")
     say("The link holds this relay's password and keeps working from run to run: share it only with your own devices."
@@ -3612,12 +3937,26 @@ def show_link():
         # a-Shell percent-encodes a URL with no % in it, "#" included, which
         # would break the link: a %3A for each ":" of relay= keeps it whole
         # (the page decodes the query).
-        url = base + route + relay.replace(":", "%3A") + "&rtc=" + rtc.state.param
+        url = base + route + relay.replace(":", "%3A") + "&rtc=" + rtc.state.param + store
         try:
             subprocess.run(["internalbrowser", url], capture_output=True, timeout=10)
         except (OSError, subprocess.SubprocessError) as e:
             say("internalbrowser: %s" % e)
     return link
+
+
+def start_storage():
+    """Makes --store's folder; without one the page keeps no IPAs here."""
+    global storage_dir
+    d = options.store_dir
+    if d is None:
+        return
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError as e:
+        say("Keeping no IPAs: can't make %s: %s." % (d, error_text(e)))
+        return
+    storage_dir = d
 
 
 async def relink():
@@ -3640,6 +3979,7 @@ async def main_async():
         return 1
     if options.wg_on:
         start_wireguard()
+    start_storage()
     show_link()
     log("Waiting for the page on UDP port %d…" % options.port)
     read_answers()

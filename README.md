@@ -707,6 +707,22 @@ logs, endpoint `127.0.0.1:51820`, allowed IPs `10.7.0.1/32`.
 - `--wg-key` adds the loop to whatever else the proxy serves; it serves
   nothing else by itself.
 
+## IPA storage (`--store`)
+
+`--store <dir>` keeps a folder of IPAs for the page, made if missing, so it
+reinstalls an app (other entitlements, a refresh that needs a reinstall)
+without the file being picked again, and lists what is in it to install:
+
+```sh
+wispproxy --in self --store ~/Sideinstall
+```
+
+The page reaches it as WebDAV at `http://storage.sideinstall.invalid/`
+through its own Wisp session: the proxy serves that name itself, with no
+socket. STATUS says `"storage": true`, and `--rtc`'s settings link ends
+with `&store=relay`, which turns it on in the page. Not with `--out pair`.
+[`docs/storage.md`](docs/storage.md) is the contract.
+
 ## Relay information: PEERS and STATUS
 
 What a page used to ask over HTTP travels in its Wisp session (extension

@@ -38,6 +38,7 @@ The settings at the top of the file:
 | `chosenICE` | `nil` | the link's password: `.random` (new on every run) or `.fixed` (kept in this app's UserDefaults, so the link keeps working); `nil` is `.fixed` for `.thisDevice`, `.random` otherwise |
 | `chosenPort` | `50891` | the UDP port the page connects to |
 | `chosenWireGuard` | `nil` | the [WireGuard loop](#the-wireguard-loop), in place of LocalDevVPN: `true`, `false`, or `nil`, which is on for `.thisDevice` |
+| `chosenStorage` | `nil` | the [IPA storage](../docs/storage.md): the page keeps the IPAs it installs from a file in this playground's `Documents/Sideinstall`, to reinstall apps without picking the file again. `true`, `false`, or `nil`, which is on in Swift Playgrounds (`--store DIR` / `--no-store` on a Mac) |
 
 The same settings as [WISPProxy's](../README.md#sideinstall-web-relay---out---in---ice)
 `--out`, `--in` and `--ice`, with the same STATUS `outbound` and `inbound`.

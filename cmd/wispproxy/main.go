@@ -102,6 +102,9 @@ type flags struct {
 	wgPrivate wgloop.Key
 	wgPeerKey *wgloop.Key // nil: any peer
 
+	// store: --store, the folder pages keep IPAs in; empty: none.
+	store string
+
 	dev     bool
 	verbose bool
 
@@ -145,6 +148,7 @@ func newFlagSet(f *flags, handling flag.ErrorHandling) *flag.FlagSet {
 	fs.StringVar(&f.wgPeer, "wg-peer", "", "with --wg-key, answer only this public `key` (the WireGuard app's); empty: any key (each peer gets only its own packets back)")
 	fs.StringVar(&f.wgListen, "wg-listen", defaultWGListen, "UDP `addr` for --wg-key, e.g. :51820 for WireGuard clients on other hosts")
 	fs.BoolVar(&f.wgGenKey, "wg-genkey", false, "print a new WireGuard private key and its public key, and exit")
+	fs.StringVar(&f.store, "store", "", "keep IPAs for pages in this `dir` (made if missing), so they reinstall an app without the file being picked again: a WebDAV folder pages reach through the proxy at http://"+server.StorageHost+"/ (nothing listens for it). --rtc's link turns it on in the page. Not with --out pair")
 	fs.BoolVar(&f.dev, "dev", false, "local development preset: --lan, listen on "+devListen+" (unless --listen), the sideinstall template, this host's private subnets (ports 49152-65535) and http://localhost:5173-style origins; added to --config if given")
 	fs.BoolVar(&f.verbose, "v", false, "log every stream, and tsnet's own logs")
 	fs.BoolVar(&f.check, "check", false, "check the config, print what it allows, and exit")
@@ -298,6 +302,9 @@ func checkFlags(f *flags) error {
 	if err := checkWGFlags(f); err != nil {
 		return err
 	}
+	if f.store != "" && f.outbound == server.OutboundPair {
+		return errors.New("--store: a proxy that only pairs (--out pair) installs nothing")
+	}
 	link := f.link
 	if link == "" {
 		link = string(rtc.PageSettings)
@@ -407,6 +414,17 @@ func main() {
 	opts := server.Options{Config: cfg, Outbound: f.outbound, Inbound: f.inbound.label(), ListenFrom: listenFrom(f.inbound), Dev: f.dev, LAN: lan, TrustProxy: f.trustProxy, Verbose: f.verbose,
 		// Through LocalDevVPN's loop, never relay_ip.
 		Loopbacks: []netip.Addr{loopAddr}}
+	if f.store != "" {
+		dir, err := filepath.Abs(f.store)
+		if err == nil {
+			err = os.MkdirAll(dir, 0o700)
+		}
+		if err != nil {
+			fatalf("--store: %v", err)
+		}
+		opts.Storage = server.StorageHandler(dir)
+		log.Printf("keeping IPAs for pages in %s", dir)
+	}
 	if entry != nil {
 		opts.RTC = &server.RTCInfo{Port: entry.port}
 		opts.Listeners = append(opts.Listeners, "webrtc udp "+entry.describe())

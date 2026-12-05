@@ -53,6 +53,8 @@ type rtcEntry struct {
 	pairing bool
 	// onDevice: the page is on this device (--on-device), so no QR code.
 	onDevice bool
+	// store: the proxy keeps IPAs (--store): the settings link says so.
+	store bool
 	verbose  bool
 	// answers: pages' answers are read from standard input.
 	answers bool
@@ -86,7 +88,7 @@ func newRTCEntry(f *flags) (*rtcEntry, error) {
 	if err := rtc.CheckSite(f.site); err != nil {
 		return nil, fmt.Errorf("--site %q: %w", f.site, err)
 	}
-	e := &rtcEntry{site: f.site, page: f.linkPage, steps: f.rtcOnly && !f.onDevice, pairing: f.pairing, onDevice: f.onDevice,
+	e := &rtcEntry{site: f.site, page: f.linkPage, steps: f.rtcOnly && !f.onDevice, pairing: f.pairing, onDevice: f.onDevice, store: f.store != "",
 		from: f.inbound, verbose: f.verbose, failed: map[netip.Addr]bool{}}
 	e.resolve = func(ctx context.Context, names []string) (map[string][]netip.Addr, error) {
 		return mdns.Resolve(ctx, names, mdns.ResolveWait)
@@ -457,6 +459,10 @@ func (e *rtcEntry) printLink() {
 		return
 	}
 	link := rtc.Link(e.site, e.page, addrs, e.state)
+	if e.store && e.page == rtc.PageSettings {
+		// The page keeps IPAs here (server.StorageHost).
+		link += "&store=relay"
+	}
 	if e.steps {
 		printLinkSteps(os.Stdout, link, e.pairing, again, e.ephemeral, e.answers)
 		return

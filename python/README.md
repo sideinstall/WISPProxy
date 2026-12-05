@@ -24,6 +24,10 @@ With no arguments in a-Shell it:
 - runs the WireGuard loop on UDP `127.0.0.1:51820`, with a key made once
   and kept in `~/Documents/.ashell-wg.json`, and writes the WireGuard app's
   config to `~/Documents/ashell-loop.conf`;
+- keeps the page's IPAs in `~/Documents/Sideinstall` (the Files app shows
+  it: On My iPhone › a-Shell › Sideinstall), so it reinstalls apps without
+  the file being picked again and lists what is there to install
+  ([IPA storage](../docs/storage.md); `--no-store` to keep none);
 - opens Sideinstall Web in a-Shell's own browser with the link, so the page
   takes this relay as its connection.
 
@@ -54,7 +58,8 @@ The command line is the Swift relay's on a Mac, plus the loop's flags:
 ```
 python3 wisp-relay.py [--out pair|sign|full] [--in self|lan|CIDRs] [--ice random|fixed]
                       [--port N] [--site URL] [--rtc-state FILE] [--rtc-rotate]
-                      [--wg-key KEY] [--wg-peer KEY] [--wg-listen ADDR] [--no-wg] [--no-browser] [-v]
+                      [--wg-key KEY] [--wg-peer KEY] [--wg-listen ADDR] [--no-wg] [--no-browser]
+                      [--store DIR] [--no-store] [-v]
 ```
 
 Outside a-Shell `--in` defaults to `lan`, and the loop runs only with

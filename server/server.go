@@ -16,6 +16,7 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -115,6 +116,9 @@ type Options struct {
 	Logf func(format string, args ...any)
 	// Verbose also logs every stream.
 	Verbose bool
+	// Storage, if set, serves the IPA storage (StorageHandler, wispproxy
+	// --store) to CONNECTs to StorageHost:StoragePort. STATUS reports it.
+	Storage http.Handler
 }
 
 // Server serves the Wisp endpoint and the HTTP API.
@@ -130,6 +134,9 @@ type Server struct {
 	// interfacesFailed: listing the host's interfaces failed and was
 	// logged, once.
 	interfacesFailed atomic.Bool
+	// The storage's HTTP server, started with its first stream.
+	storageOnce sync.Once
+	storageLn   *storageListener
 }
 
 // New makes a Server.
@@ -212,6 +219,8 @@ type Status struct {
 	LAN bool `json:"lan"`
 	// RTC is the WebRTC entry, when it is on.
 	RTC *RTCInfo `json:"rtc,omitempty"`
+	// Storage: the relay keeps IPAs for pages (--store), at StorageHost.
+	Storage bool `json:"storage,omitempty"`
 	// Exit is where destinations the tailnet doesn't own leave from.
 	Exit        ExitInfo      `json:"exit"`
 	Listeners   []string      `json:"listeners"`
@@ -285,6 +294,7 @@ func (s *Server) Status() Status {
 		st.Tailnet = s.opts.Tailnet()
 	}
 	st.RTC = s.opts.RTC
+	st.Storage = s.opts.Storage != nil
 	st.Exit = ExitInfo{Kind: "local"}
 	if s.opts.ExitNode != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

@@ -49,6 +49,16 @@ func (s *Server) dial(ctx context.Context, c wisp.Connect, remote string) (net.C
 	if len(host) > 2 && host[0] == '[' && host[len(host)-1] == ']' {
 		host = host[1 : len(host)-1]
 	}
+	if isStorage(host) {
+		if s.opts.Storage == nil || c.Port != StoragePort {
+			return nil, wisp.ReasonBlocked, "this relay keeps no IPAs (--store)"
+		}
+		conn, err := s.openStorage(ctx)
+		if err != nil {
+			return nil, reasonFor(err), err.Error()
+		}
+		return conn, 0, ""
+	}
 	if addr, err := netip.ParseAddr(host); err == nil {
 		if addr.Zone() != "" || !s.cfg.TailnetAllowed(addr, c.Port) {
 			return nil, wisp.ReasonBlocked, "no allow.tailnet rule covers this address and port"
