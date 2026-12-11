@@ -482,12 +482,30 @@ struct IP: Hashable, CustomStringConvertible {
         return seg(0) & 0xe000 == 0x2000 && !(seg(0) == 0x2001 && seg(1) == 0x0db8)
     }
 
+    /// The IPv4 blocks that aren't public: this network, private, loopback,
+    /// link-local, multicast and reserved, documentation, shared (carrier-
+    /// grade NAT), IETF protocol assignments and benchmarking. (A list, not
+    /// one expression: that took Swift Playgrounds' type checker too long.)
+    static let specialV4: [Cidr] = [
+        Cidr(ip: IP(bytes: [0, 0, 0, 0]), bits: 8),
+        Cidr(ip: IP(bytes: [10, 0, 0, 0]), bits: 8),
+        Cidr(ip: IP(bytes: [172, 16, 0, 0]), bits: 12),
+        Cidr(ip: IP(bytes: [192, 168, 0, 0]), bits: 16),
+        Cidr(ip: IP(bytes: [127, 0, 0, 0]), bits: 8),
+        Cidr(ip: IP(bytes: [169, 254, 0, 0]), bits: 16),
+        Cidr(ip: IP(bytes: [224, 0, 0, 0]), bits: 4),
+        Cidr(ip: IP(bytes: [240, 0, 0, 0]), bits: 4),
+        Cidr(ip: IP(bytes: [192, 0, 2, 0]), bits: 24),
+        Cidr(ip: IP(bytes: [198, 51, 100, 0]), bits: 24),
+        Cidr(ip: IP(bytes: [203, 0, 113, 0]), bits: 24),
+        Cidr(ip: IP(bytes: [100, 64, 0, 0]), bits: 10),
+        Cidr(ip: IP(bytes: [192, 0, 0, 0]), bits: 24),
+        Cidr(ip: IP(bytes: [198, 18, 0, 0]), bits: 15),
+    ]
+
     static func publicV4(_ o: Bytes) -> Bool {
-        !(o[0] == 0 || o[0] == 10 || (o[0] == 172 && o[1] & 0xf0 == 16) || (o[0] == 192 && o[1] == 168) ||
-            o[0] == 127 || (o[0] == 169 && o[1] == 254) || o[0] & 0xf0 == 224 || o[0] >= 240 ||
-            (o[0] == 192 && o[1] == 0 && o[2] == 2) || (o[0] == 198 && o[1] == 51 && o[2] == 100) ||
-            (o[0] == 203 && o[1] == 0 && o[2] == 113) || (o[0] == 100 && o[1] & 0xc0 == 64) ||
-            (o[0] == 192 && o[1] == 0 && o[2] == 0) || (o[0] == 198 && o[1] & 0xfe == 18))
+        let ip = IP(bytes: o)
+        return !specialV4.contains { $0.contains(ip) }
     }
 
     static let mdnsGroup = IP(bytes: [224, 0, 0, 251])
@@ -2692,9 +2710,17 @@ func storageTarget(_ raw: String) -> (full: String, parts: [String])? {
     guard let dir = storageDir else { return nil }
     let path = String(raw.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
     guard let decoded = path.removingPercentEncoding else { return nil }
-    let parts = decoded.split(separator: "/").map(String.init).filter { $0 != "." }
-    if parts.contains(where: { $0.hasPrefix(".") || $0.contains("\0") || $0.contains("\\") }) { return nil }
-    return (parts.reduce(URL(fileURLWithPath: dir)) { $0.appendingPathComponent($1) }.path, parts)
+    let parts: [String] = decoded.split(separator: "/").map(String.init).filter { $0 != "." }
+    if parts.contains(where: storagePartRefused) { return nil }
+    var url = URL(fileURLWithPath: dir)
+    for part in parts { url.appendPathComponent(part) }
+    return (url.path, parts)
+}
+
+/// A path part the storage doesn't serve: hidden (or ".."), a NUL, a backslash.
+func storagePartRefused(_ part: String) -> Bool {
+    let nul: Character = "\0", backslash: Character = "\\"
+    return part.hasPrefix(".") || part.contains(nul) || part.contains(backslash)
 }
 
 func httpDate(_ d: Date) -> String {
@@ -4182,10 +4208,22 @@ func qrModules(_ text: String) -> [[Bool]]? {
     rows = rows[top...bottom].map { Array($0[left...right]) }
     // The top-right corner holds a finder pattern; if it doesn't, the bitmap came out upside down.
     let n = rows.count
-    let finder = (0..<7).allSatisfy { i in (0..<7).allSatisfy { j in
-        rows[i][n - 7 + j] == (i == 0 || i == 6 || j == 0 || j == 6 || (2...4).contains(i) && (2...4).contains(j))
-    } }
+    var finder = true
+    for i in 0..<7 {
+        for j in 0..<7 where rows[i][n - 7 + j] != finderDark(i, j) {
+            finder = false
+        }
+    }
     return finder ? rows : rows.reversed()
+}
+
+/// Whether module (i, j) of a 7×7 finder pattern is dark: its outer ring
+/// and its 3×3 center. (Kept apart from qrModules: as one expression it
+/// took Swift Playgrounds' type checker too long.)
+func finderDark(_ i: Int, _ j: Int) -> Bool {
+    let ring: Bool = i == 0 || i == 6 || j == 0 || j == 6
+    let center: Bool = (2...4).contains(i) && (2...4).contains(j)
+    return ring || center
 }
 
 /// Half blocks, two rows of modules per line. With color: dark on bright
