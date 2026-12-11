@@ -4270,6 +4270,9 @@ let screen = Screen()
 struct ScreenView: View {
     @ObservedObject var model: Screen
     @State var answer = ""
+    /// Opens the link in Safari. (A playground book runs as an app
+    /// extension, where UIApplication.shared isn't available.)
+    @Environment(\.openURL) var openURL
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
@@ -4295,7 +4298,7 @@ struct ScreenView: View {
                 if !model.link.isEmpty {
                     HStack {
                         Button("Copy link") { UIPasteboard.general.string = model.link }
-                        Button("Open") { if let url = URL(string: model.link) { UIApplication.shared.open(url) } }
+                        Button("Open") { if let url = URL(string: model.link) { openURL(url) } }
                     }
                 }
                 #endif
