@@ -1484,7 +1484,7 @@ final class Sctp {
         let sum = crc(crc32cTable, copy)
         guard p[8] == UInt8(sum & 0xff), p[9] == UInt8(sum >> 8 & 0xff), p[10] == UInt8(sum >> 16 & 0xff), p[11] == UInt8(sum >> 24) else { return events }
         let tag = p.u32(4)
-        var replies = Bytes(), gotData = false
+        var replies = Bytes(), gotData = false, opened = false
         var pos = 12
         while pos + 4 <= p.count {
             let type = p[pos], flags = p[pos + 1], len = p.u16(pos + 2)
@@ -1501,7 +1501,7 @@ final class Sctp {
                 replies += chunk(11, 0, [])
                 if state == .listen {
                     state = .established
-                    events.append(.open)
+                    opened = true
                 }
             case 0 where state == .established && value.count > 12: // DATA
                 gotData = true
@@ -1538,6 +1538,10 @@ final class Sctp {
         }
         if gotData { replies += sack() }
         if !replies.isEmpty { events.append(.send(packet(replies))) }
+        // Open only after the COOKIE ACK is on its way: what the page is sent
+        // on open (the Wisp INFO) would otherwise reach it first, be dropped,
+        // and arrive only when retransmitted a second later.
+        if opened { events.append(.open) }
         events += flush()
         return events
     }

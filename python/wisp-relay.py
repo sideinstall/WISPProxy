@@ -1457,6 +1457,7 @@ class Sctp:
         tag = u32(p, 4)
         replies = b""
         got_data = False
+        opened = False
         pos = 12
         while pos + 4 <= len(p):
             typ, flags, n = p[pos], p[pos + 1], u16(p, pos + 2)
@@ -1474,7 +1475,7 @@ class Sctp:
                 replies += self.chunk(11, 0, b"")
                 if self.state == "listen":
                     self.state = "established"
-                    events.append(("open",))
+                    opened = True
             elif typ == 0 and self.state == "established" and len(value) > 12:  # DATA
                 got_data = True
                 self.on_data(flags, u32(value, 0), u32(value, 8), value[12:], events)
@@ -1507,6 +1508,11 @@ class Sctp:
             replies += self.sack()
         if replies:
             events.append(("send", self.packet(replies)))
+        # Open only after the COOKIE ACK is on its way: what the page is sent
+        # on open (the Wisp INFO) would otherwise reach it first, be dropped,
+        # and arrive only when retransmitted a second later.
+        if opened:
+            events.append(("open",))
         events += self.flush()
         return events
 
