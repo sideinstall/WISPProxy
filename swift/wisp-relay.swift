@@ -378,22 +378,37 @@ func base64url(_ b: Bytes) -> String {
         .replacingOccurrences(of: "=", with: "")
 }
 
+/// Eight tables of 256 for a CRC eight bytes at a time ("slicing by 8"):
+/// table k (at k * 256) is the CRC of a byte followed by k zero bytes.
 func crcTable(_ poly: UInt32) -> [UInt32] {
-    (0..<256).map { i -> UInt32 in
+    var t = [UInt32](repeating: 0, count: 8 * 256)
+    for i in 0..<256 {
         var c = UInt32(i)
         for _ in 0..<8 { c = c & 1 != 0 ? poly ^ (c >> 1) : c >> 1 }
-        return c
+        t[i] = c
     }
+    for i in 256..<2048 { t[i] = t[i - 256] >> 8 ^ t[Int(t[i - 256] & 0xff)] }
+    return t
 }
 
 let crc32Table = crcTable(0xEDB8_8320) // STUN's FINGERPRINT
 let crc32cTable = crcTable(0x82F6_3B78) // SCTP's checksum
 
+/// Eight bytes a turn: besides being faster, few statements per byte keep
+/// the relay usable with Swift Playgrounds' Enable Results on, which logs
+/// every statement a loop runs (three a byte with the plain loop).
 func crc(_ table: [UInt32], _ data: Bytes) -> UInt32 {
     var c: UInt32 = ~0
     table.withUnsafeBufferPointer { t in
-        data.withUnsafeBufferPointer { d in
-            for b in d { c = t[Int((c ^ UInt32(b)) & 0xff)] ^ (c >> 8) }
+        data.withUnsafeBytes { d in
+            let whole = d.count - d.count % 8
+            for i in stride(from: 0, to: whole, by: 8) {
+                let a: UInt32 = c ^ d.loadUnaligned(fromByteOffset: i, as: UInt32.self).littleEndian
+                let b: UInt32 = d.loadUnaligned(fromByteOffset: i + 4, as: UInt32.self).littleEndian
+                let high: UInt32 = t[1792 + Int(a & 0xff)] ^ t[1536 + Int(a >> 8 & 0xff)] ^ t[1280 + Int(a >> 16 & 0xff)] ^ t[1024 + Int(a >> 24)]
+                c = high ^ t[768 + Int(b & 0xff)] ^ t[512 + Int(b >> 8 & 0xff)] ^ t[256 + Int(b >> 16 & 0xff)] ^ t[Int(b >> 24)]
+            }
+            for i in whole..<d.count { c = t[Int((c ^ UInt32(d[i])) & 0xff)] ^ (c >> 8) }
         }
     }
     return ~c
@@ -1498,11 +1513,9 @@ final class Sctp {
 
     func handle(_ p: Bytes) -> [SctpEvent] {
         var events: [SctpEvent] = []
+        // The checksum goes unchecked: DTLS has already authenticated every
+        // byte of the packet (RFC 9653 drops it on the wire for this reason).
         guard p.count >= 16, state != .closed else { return events }
-        var copy = p
-        copy[8...11] = [0, 0, 0, 0]
-        let sum = crc(crc32cTable, copy)
-        guard p[8] == UInt8(sum & 0xff), p[9] == UInt8(sum >> 8 & 0xff), p[10] == UInt8(sum >> 16 & 0xff), p[11] == UInt8(sum >> 24) else { return events }
         let tag = p.u32(4)
         var replies = Bytes(), gotData = false, opened = false
         var pos = 12
@@ -1669,7 +1682,9 @@ final class Sctp {
         // missing below the newest TSN acknowledged; at three, it goes again.
         guard let h = newest else { return }
         var lost = false
-        for i in unacked.indices where unacked[i].counted && after(h, unacked[i].tsn) {
+        for i in unacked.indices {
+            guard after(h, unacked[i].tsn) else { break } // in TSN order
+            guard unacked[i].counted else { continue }
             unacked[i].misses += 1
             if unacked[i].misses >= 3 && !unacked[i].fastRetransmitted {
                 unacked[i].fastRetransmitted = true
