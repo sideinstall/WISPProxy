@@ -1436,7 +1436,14 @@ final class Sctp {
         let chunk: Bytes
         var sent: Date
         var tries: Int
-        var acked: Bool
+        var acked = false
+        /// Counted in inFlightBytes: sent, not acknowledged, not taken as lost.
+        var counted = true
+        /// Taken as lost (a timeout, or three miss indications): to be sent again.
+        var resend = false
+        /// SACKs that acknowledged a later TSN while this one stayed missing.
+        var misses = 0
+        var fastRetransmitted = false
     }
     var state = State.listen
     var ports: Bytes = [0x13, 0x88, 0x13, 0x88]
@@ -1451,12 +1458,25 @@ final class Sctp {
     var unacked: [Outgoing] = [] // in TSN order
     var queued: [(tsn: UInt32, chunk: Bytes)] = []
     var queuedHead = 0
-    var queuedBytes = 0, inFlightBytes = 0
-    let maxPayload = 1100, maxPacket = 1200, ourWindow: UInt32 = 1 << 20, rto = 1.0
+    var queuedBytes = 0, inFlightBytes = 0, resendBytes = 0
+    let maxPayload = 1100, maxPacket = 1200, ourWindow: UInt32 = 1 << 20
     let maxInFlight = 512 * 1024, maxMessage = 262_144
+    /// Congestion control (RFC 9260 section 7.2): without it a burst of
+    /// packets overflows a send buffer or the Wi-Fi on the way, and the
+    /// lost ones hold every later message back until they come again.
+    var cwnd = 4380, ssthresh = Int.max, partialBytesAcked = 0
+    /// In fast recovery (no further cut) until the cumulative TSN reaches this.
+    var fastRecoveryExit: UInt32?
+    /// Fast retransmission: the next flush sends one packet of lost chunks whatever the window.
+    var forceResend = false
+    /// The retransmission timeout (RFC 9260 section 6.3), from the round trips measured.
+    var rto = 1.0, srtt: Double?, rttvar = 0.0
+    /// The page acknowledges within tens of milliseconds on a LAN; the
+    /// floor still leaves room for Wi-Fi's slower moments.
+    let rtoMin = 0.1, rtoMax = 8.0, maxTries = 12
 
     /// What waits to reach the page: the channel's buffered amount.
-    var bufferedBytes: Int { queuedBytes + inFlightBytes }
+    var bufferedBytes: Int { queuedBytes + inFlightBytes + resendBytes }
 
     func chunk(_ type: UInt8, _ flags: UInt8, _ value: Bytes) -> Bytes {
         var c: Bytes = [type, flags]
@@ -1578,27 +1598,103 @@ final class Sctp {
     func onSack(_ v: Bytes) {
         let cum = v.u32(0)
         peerWindow = v.u32(4)
+        let now = Date(), flightBefore = inFlightBytes
+        var ackedBytes = 0, cumAdvanced = false
+        var newest: UInt32? // the highest TSN this SACK acknowledges for the first time
+        var rtt: Double?
+        func acknowledge(_ i: Int) {
+            if unacked[i].counted {
+                inFlightBytes -= unacked[i].chunk.count
+                unacked[i].counted = false
+            }
+            if unacked[i].resend {
+                unacked[i].resend = false
+                resendBytes -= unacked[i].chunk.count
+            }
+            ackedBytes += unacked[i].chunk.count
+            if unacked[i].tries == 1 { rtt = now.timeIntervalSince(unacked[i].sent) } // Karn: first sends only
+            newest = unacked[i].tsn
+        }
         var done = 0
         while done < unacked.count && !after(unacked[done].tsn, cum) {
-            if !unacked[done].acked { inFlightBytes -= unacked[done].chunk.count }
+            if !unacked[done].acked {
+                acknowledge(done)
+                cumAdvanced = true
+            }
             done += 1
         }
         unacked.removeFirst(done)
         // Gap ack blocks: received, not to be sent again.
-        guard let first = unacked.first?.tsn else { return }
-        let gaps = v.u16(8)
-        for g in 0..<gaps where 12 + g * 4 + 4 <= v.count {
-            let start = cum &+ UInt32(v.u16(12 + g * 4)), end = cum &+ UInt32(v.u16(14 + g * 4))
-            var tsn = start
-            while !after(tsn, end) {
-                let i = Int(tsn &- first)
-                if i >= 0 && i < unacked.count && !unacked[i].acked {
-                    unacked[i].acked = true
-                    inFlightBytes -= unacked[i].chunk.count
+        if let first = unacked.first?.tsn {
+            let gaps = v.u16(8)
+            for g in 0..<gaps where 12 + g * 4 + 4 <= v.count {
+                let start = cum &+ UInt32(v.u16(12 + g * 4)), end = cum &+ UInt32(v.u16(14 + g * 4))
+                var tsn = start
+                while !after(tsn, end) {
+                    let i = Int(tsn &- first)
+                    if i >= 0 && i < unacked.count && !unacked[i].acked {
+                        unacked[i].acked = true
+                        acknowledge(i)
+                    }
+                    tsn = tsn &+ 1
                 }
-                tsn = tsn &+ 1
             }
         }
+        if let r = rtt {
+            if let sr = srtt {
+                rttvar = 0.75 * rttvar + 0.25 * abs(sr - r)
+                srtt = 0.875 * sr + 0.125 * r
+            } else {
+                srtt = r
+                rttvar = r / 2
+            }
+            rto = min(rtoMax, max(rtoMin, (srtt ?? r) + 4 * rttvar))
+        }
+        if let exit = fastRecoveryExit, !after(exit, cum) { fastRecoveryExit = nil }
+        // The window grows while it is used in full: by a packet per SACK in
+        // slow start, by a packet per window's worth afterwards.
+        if cumAdvanced && fastRecoveryExit == nil && flightBefore + maxPacket >= cwnd {
+            if cwnd <= ssthresh {
+                cwnd += min(ackedBytes, maxPacket)
+            } else {
+                partialBytesAcked += ackedBytes
+                if partialBytesAcked >= cwnd {
+                    partialBytesAcked -= cwnd
+                    cwnd += maxPacket
+                }
+            }
+        }
+        if inFlightBytes == 0 { partialBytesAcked = 0 }
+        // Miss indications (RFC 9260 section 7.2.4, HTNA): a chunk still
+        // missing below the newest TSN acknowledged; at three, it goes again.
+        guard let h = newest else { return }
+        var lost = false
+        for i in unacked.indices where unacked[i].counted && after(h, unacked[i].tsn) {
+            unacked[i].misses += 1
+            if unacked[i].misses >= 3 && !unacked[i].fastRetransmitted {
+                unacked[i].fastRetransmitted = true
+                markLost(i)
+                lost = true
+            }
+        }
+        if lost {
+            if fastRecoveryExit == nil {
+                ssthresh = max(cwnd / 2, 4 * maxPacket)
+                cwnd = ssthresh
+                partialBytesAcked = 0
+                fastRecoveryExit = nextTSN &- 1
+            }
+            forceResend = true
+        }
+    }
+
+    /// Takes a chunk as lost: out of the flight, to be sent again.
+    func markLost(_ i: Int) {
+        unacked[i].counted = false
+        unacked[i].resend = true
+        unacked[i].misses = 0
+        inFlightBytes -= unacked[i].chunk.count
+        resendBytes += unacked[i].chunk.count
     }
 
     func onData(_ flags: UInt8, _ tsn: UInt32, _ ppid: UInt32, _ data: Bytes, _ events: inout [SctpEvent]) {
@@ -1668,21 +1764,42 @@ final class Sctp {
         return flush()
     }
 
-    /// Sends what the page's window lets in, small chunks bundled.
+    /// Sends what the windows let in, small chunks bundled: first the chunks
+    /// taken as lost, in TSN order, then new ones.
     func flush() -> [SctpEvent] {
         var events: [SctpEvent] = []
         var bundle = Bytes()
         let now = Date()
-        while queuedHead < queued.count {
-            let q = queued[queuedHead]
-            let window = min(Int(peerWindow), maxInFlight)
-            if inFlightBytes > 0 && inFlightBytes + q.chunk.count > window { break }
-            if !bundle.isEmpty && bundle.count + q.chunk.count > maxPacket - 12 {
+        let window = min(Int(peerWindow), maxInFlight, cwnd)
+        // A fast retransmission sends its first packet whatever the window.
+        var force = forceResend
+        forceResend = false
+        func add(_ c: Bytes) {
+            if !bundle.isEmpty && bundle.count + c.count > maxPacket - 12 {
                 events.append(.send(packet(bundle)))
                 bundle = []
+                force = false
             }
-            bundle += q.chunk
-            unacked.append(Outgoing(tsn: q.tsn, chunk: q.chunk, sent: now, tries: 1, acked: false))
+            bundle += c
+        }
+        if resendBytes > 0 {
+            for i in unacked.indices where unacked[i].resend {
+                let size = unacked[i].chunk.count
+                if !force && inFlightBytes > 0 && inFlightBytes + size > window { break }
+                add(unacked[i].chunk)
+                unacked[i].resend = false
+                unacked[i].counted = true
+                unacked[i].sent = now
+                unacked[i].tries += 1
+                inFlightBytes += size
+                resendBytes -= size
+            }
+        }
+        while resendBytes == 0 && queuedHead < queued.count {
+            let q = queued[queuedHead]
+            if inFlightBytes > 0 && inFlightBytes + q.chunk.count > window { break }
+            add(q.chunk)
+            unacked.append(Outgoing(tsn: q.tsn, chunk: q.chunk, sent: now, tries: 1))
             inFlightBytes += q.chunk.count
             queuedBytes -= q.chunk.count
             queuedHead += 1
@@ -1695,21 +1812,29 @@ final class Sctp {
         return events
     }
 
-    /// Resends what the browser hasn't acknowledged in time.
+    /// Takes what the browser hasn't acknowledged in time as lost: the
+    /// window drops to one packet and the timeout doubles (RFC 9260
+    /// sections 6.3.3 and 7.2.3).
     func tick() -> [SctpEvent] {
         guard state == .established else { return [] }
-        var events: [SctpEvent] = []
         let now = Date()
-        for i in unacked.indices where !unacked[i].acked && now.timeIntervalSince(unacked[i].sent) >= rto * Double(1 << min(unacked[i].tries - 1, 3)) {
-            unacked[i].sent = now
-            unacked[i].tries += 1
-            if unacked[i].tries > 10 {
+        var expired = false
+        for i in unacked.indices where unacked[i].counted && now.timeIntervalSince(unacked[i].sent) >= rto {
+            if unacked[i].tries >= maxTries {
                 state = .closed
                 return [.closed("the page stopped acknowledging")]
             }
-            events.append(.send(packet(unacked[i].chunk)))
+            markLost(i)
+            expired = true
         }
-        return events
+        if expired {
+            ssthresh = max(cwnd / 2, 4 * maxPacket)
+            cwnd = maxPacket
+            partialBytesAcked = 0
+            fastRecoveryExit = nil
+            rto = min(rto * 2, rtoMax)
+        }
+        return flush()
     }
 
     func abort() -> Bytes? {
@@ -1819,7 +1944,7 @@ final class RtcServer: @unchecked Sendable {
         l.start(queue: queue)
         listener = l
         let t = DispatchSource.makeTimerSource(queue: queue)
-        t.schedule(deadline: .now() + 0.2, repeating: 0.2)
+        t.schedule(deadline: .now() + 0.05, repeating: 0.05)
         t.setEventHandler { [weak self] in self?.tick() }
         t.resume()
         timer = t
