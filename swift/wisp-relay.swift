@@ -4398,6 +4398,7 @@ func qrText(_ m: [[Bool]], color: Bool) -> String {
 #if canImport(PlaygroundSupport)
 final class Screen: ObservableObject {
     @Published var title = "Starting the relay…"
+    @Published var warning = ""
     @Published var qr: CGImage?
     @Published var link = ""
     @Published var steps: [String] = []
@@ -4428,10 +4429,33 @@ func qrImage(_ m: [[Bool]]) -> CGImage? {
 }
 
 /// The QR code's side: as large as the live view allows with the title
-/// above it and the playground's Stop button below, so it shows whole.
-func qrSide(_ size: CGSize) -> CGFloat {
-    let fit: CGFloat = min(size.width - 32, size.height - 140)
+/// (and a warning, if any) above it and the playground's Stop button
+/// below, so it shows whole.
+func qrSide(_ size: CGSize, above: CGFloat) -> CGFloat {
+    let fit: CGFloat = min(size.width - 32, size.height - 140 - above)
     return max(160, min(400, fit))
+}
+
+/// Whether Swift Playgrounds' Enable Results is on. It logs every step
+/// this page takes, a few calls into its logger for each turn of a loop,
+/// which makes the relay several times slower: the iPhone's tunnel then
+/// times out. 2000 turns of a plain loop take a few hundredths of a
+/// millisecond without it and several milliseconds with it; the fastest
+/// of three runs keeps a busy moment from counting.
+func resultsAreLogged() -> Bool {
+    var fastest = UInt64.max
+    var x: UInt32 = 0
+    for _ in 0..<3 {
+        let start = DispatchTime.now().uptimeNanoseconds
+        var i = 0
+        while i < 2000 {
+            x = x &* 31 &+ 7
+            i += 1
+        }
+        fastest = min(fastest, DispatchTime.now().uptimeNanoseconds - start)
+    }
+    withExtendedLifetime(x) {}
+    return fastest > 1_500_000
 }
 
 /// The relay's lines. A view of its own, compared before it's drawn
@@ -4455,7 +4479,8 @@ struct ScreenView: View {
     @Environment(\.openURL) var openURL
     var body: some View {
         GeometryReader { geo in
-            ScrollView { content(qrSide(geo.size)) }
+            let above: CGFloat = model.warning.isEmpty ? 0 : 80
+            ScrollView { content(qrSide(geo.size, above: above)) }
         }
     }
 
@@ -4463,6 +4488,9 @@ struct ScreenView: View {
     func content(_ side: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(model.title).font(.headline)
+            if !model.warning.isEmpty {
+                Text(model.warning).font(.callout).foregroundColor(.orange)
+            }
             if let qr = model.qr {
                 Image(decorative: qr, scale: 1)
                     .interpolation(.none)
@@ -4741,6 +4769,13 @@ func stop(_ text: String) {
 
 func main() {
     options = parseOptions()
+    #if canImport(PlaygroundSupport)
+    if resultsAreLogged() {
+        let text = "Enable Results is on: Swift Playgrounds logs every step of this page, which makes the relay several times slower, and the iPhone's connection can time out. Turn Enable Results off and run the page again."
+        say(text)
+        DispatchQueue.main.async { screen.warning = text }
+    }
+    #endif
     let state = linkState()
     let server = RtcServer(state: state, port: options.port)
     rtc = server
