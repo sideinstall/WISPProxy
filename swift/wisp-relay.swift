@@ -4398,7 +4398,7 @@ func qrText(_ m: [[Bool]], color: Bool) -> String {
 #if canImport(PlaygroundSupport)
 final class Screen: ObservableObject {
     @Published var title = "Starting the relay…"
-    @Published var modules: [[Bool]] = []
+    @Published var qr: CGImage?
     @Published var link = ""
     @Published var steps: [String] = []
     @Published var lines: [String] = []
@@ -4411,6 +4411,42 @@ final class Screen: ObservableObject {
 
 let screen = Screen()
 
+/// The QR code as a bitmap: one pixel per module, in a two-module quiet
+/// zone. Made once; the live view only scales it (without smoothing), so
+/// resizing the live view runs none of this page's code for it.
+func qrImage(_ m: [[Bool]]) -> CGImage? {
+    let quiet = 2, n = m.count + 2 * quiet
+    var pixels = Bytes(repeating: 255, count: n * n)
+    for (y, row) in m.enumerated() {
+        for (x, dark) in row.enumerated() where dark {
+            pixels[(y + quiet) * n + x + quiet] = 0
+        }
+    }
+    guard let provider = CGDataProvider(data: Data(pixels) as CFData) else { return nil }
+    let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue)
+    return CGImage(width: n, height: n, bitsPerComponent: 8, bitsPerPixel: 8, bytesPerRow: n, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: info, provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+}
+
+/// The QR code's side: as large as the live view allows with the title
+/// above it and the playground's Stop button below, so it shows whole.
+func qrSide(_ size: CGSize) -> CGFloat {
+    let fit: CGFloat = min(size.width - 32, size.height - 140)
+    return max(160, min(400, fit))
+}
+
+/// The relay's lines. A view of its own, compared before it's drawn
+/// again, so resizing the live view doesn't lay out all of them again.
+struct LogLines: View, Equatable {
+    let lines: [String]
+    var body: some View {
+        LazyVStack(alignment: .leading, spacing: 12) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { line in
+                Text(line.element).font(.system(.caption, design: .monospaced))
+            }
+        }
+    }
+}
+
 struct ScreenView: View {
     @ObservedObject var model: Screen
     @State var answer = ""
@@ -4418,42 +4454,38 @@ struct ScreenView: View {
     /// extension, where UIApplication.shared isn't available.)
     @Environment(\.openURL) var openURL
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(model.title).font(.headline)
-                answerControls
-                if !model.modules.isEmpty {
-                    let modules = model.modules
-                    Canvas { ctx, size in
-                        let n = modules.count + 4, cell = min(size.width, size.height) / CGFloat(n)
-                        ctx.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
-                        for (y, row) in modules.enumerated() {
-                            for (x, dark) in row.enumerated() where dark {
-                                ctx.fill(Path(CGRect(x: CGFloat(x + 2) * cell, y: CGFloat(y + 2) * cell, width: cell, height: cell)), with: .color(.black))
-                            }
-                        }
-                    }
-                    .frame(width: 320, height: 320)
+        GeometryReader { geo in
+            ScrollView { content(qrSide(geo.size)) }
+        }
+    }
+
+    /// The QR code first, so it shows without scrolling; then the rest.
+    func content(_ side: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(model.title).font(.headline)
+            if let qr = model.qr {
+                Image(decorative: qr, scale: 1)
+                    .interpolation(.none)
+                    .resizable()
+                    .frame(width: side, height: side)
                     .frame(maxWidth: .infinity)
-                }
-                ForEach(model.steps, id: \.self) { Text($0).font(.callout) }
-                Text(model.link).font(.caption2).textSelection(.enabled)
-                #if canImport(UIKit)
-                if !model.link.isEmpty {
-                    HStack {
-                        Button("Copy link") { UIPasteboard.general.string = model.link }
-                        Button("Open") { if let url = URL(string: model.link) { openURL(url) } }
-                    }
-                }
-                #endif
-                if !model.wgKey.isEmpty { wireGuardBox }
-                Divider()
-                ForEach(Array(model.lines.enumerated()), id: \.offset) { line in
-                    Text(line.element).font(.system(.caption, design: .monospaced))
+            }
+            answerControls
+            ForEach(model.steps, id: \.self) { Text($0).font(.callout) }
+            Text(model.link).font(.caption2).textSelection(.enabled)
+            #if canImport(UIKit)
+            if !model.link.isEmpty {
+                HStack {
+                    Button("Copy link") { UIPasteboard.general.string = model.link }
+                    Button("Open") { if let url = URL(string: model.link) { openURL(url) } }
                 }
             }
-            .padding()
+            #endif
+            if !model.wgKey.isEmpty { wireGuardBox }
+            Divider()
+            LogLines(lines: model.lines).equatable()
         }
+        .padding()
     }
 
     /// The WireGuard loop: its state, and its config for the WireGuard app.
@@ -4691,7 +4723,7 @@ func showLink() {
     let title = profileTitle(), list = steps()
     DispatchQueue.main.async {
         screen.title = title
-        screen.modules = modules ?? []
+        screen.qr = modules.flatMap(qrImage)
         screen.link = link
         screen.steps = list
     }
