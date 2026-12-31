@@ -51,12 +51,18 @@ a-Shell percent-encodes a URL that has no `%` in it, `#` included, which
 would break the link. The URL it is given writes each `:` of `relay=` as
 `%3A`; the page decodes it.
 
+The page may connect to the device's ports, Apple's hosts and the anisette
+servers in `INTERNET_RULES` only. If the log says a host was blocked that
+the page needs, run `python3 wisp-relay.py --allow-all`, or change the
+file's second line to `ALLOW_ALL = True`: any host is then allowed, this
+network's included.
+
 ## Elsewhere
 
 The command line is the Swift relay's on a Mac, plus the loop's flags:
 
 ```
-python3 wisp-relay.py [--out pair|sign|full] [--in self|lan|CIDRs] [--ice random|fixed]
+python3 wisp-relay.py [--out pair|sign|full | --allow-all] [--in self|lan|CIDRs] [--ice random|fixed]
                       [--port N] [--site URL] [--rtc-state FILE] [--rtc-rotate]
                       [--wg-key KEY] [--wg-peer KEY] [--wg-listen ADDR] [--no-wg] [--no-browser]
                       [--store DIR] [--no-store] [-v]

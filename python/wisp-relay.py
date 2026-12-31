@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+ALLOW_ALL = False  # True: let the page connect to any host, port and address (the same as --allow-all)
 # Sideinstall Web: a Wisp relay in one Python file, for a-Shell on an iPhone.
 #
 # A port of swift/wisp-relay.swift (the iPad's relay) for a-Shell, whose
@@ -51,7 +52,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM, ChaCha20Poly1305
 
-RELAY_VERSION = "1.0.0"
+RELAY_VERSION = "1.1.0"
 RELAY_NAME = "wisp-relay-python"
 IN_ASHELL = os.environ.get("TERM_PROGRAM") == "a-Shell"  # a-Shell and a-Shell mini alike
 APP_NAME = os.environ.get("APPNAME") or "a-Shell"  # its folder in the Files app
@@ -76,7 +77,7 @@ STORAGE_PORT = 80
 STORAGE_HEAD_MAX = 64 * 1024  # a request's head
 STORAGE_BODY_MAX = 1 << 20  # a request's body, but a PUT's
 
-USAGE = """Usage: python3 wisp-relay.py [--out pair|sign|full] [--in self|lan|CIDRs] [--ice random|fixed] [options]
+USAGE = """Usage: python3 wisp-relay.py [--out pair|sign|full | --allow-all] [--in self|lan|CIDRs] [--ice random|fixed] [options]
 
 A Wisp relay for Sideinstall Web that a page reaches over WebRTC, made for
 a-Shell on an iPhone (the Swift relay is the iPad's). In a-Shell it serves
@@ -84,7 +85,9 @@ this device alone, runs the WireGuard loop, and opens the page in a-Shell's
 browser.
 
   --out WHAT        what it does for the page: pair (connecting nowhere), sign (pairing and
-                    installing; default) or full (anything anywhere, for debugging)
+                    installing; default) or full (anything anywhere)
+  --allow-all       the same as --out full: when a host the page needs is refused, such as an
+                    anisette server of your own (or set ALLOW_ALL = True on this file's second line)
   --in WHO          whom it serves: self (this device: the link lists 10.7.0.1 first), lan (any
                     local address) or comma-separated CIDRs; default self in a-Shell, else lan
   --ice MODE        the link's password: random (new on every run) or fixed (kept);
@@ -117,7 +120,7 @@ def published_site():
 
 class Options:
     def __init__(self):
-        self.outbound = "sign"
+        self.outbound = "full" if ALLOW_ALL else "sign"
         self.inbound = None  # "self", "lan" or a list of CIDR texts
         self.ice = None
         self.port = DEFAULT_PORT
@@ -177,6 +180,8 @@ def parse_options(argv):
             if v not in ("pair", "sign", "full"):
                 bad("--out takes pair, sign or full")
             o.outbound = v
+        elif arg == "--allow-all":
+            o.outbound = "full"
         elif arg == "--in":
             v = value(arg)
             if v in ("self", "lan"):
@@ -691,7 +696,7 @@ def bound_addresses(v4, v6):
 INTERNET_RULES = [
     (["gsa.apple.com", "developerservices2.apple.com"], ["443"]),
     (["apps.mzstatic.com"], ["443"]),
-    (["new.ani.sidestore.io", "win.ani.sidestore.io"], ["443"]),
+    (["new.ani.sidestore.io", "win.ani.sidestore.io", "mac-ani.jkcoxson.com"], ["443"]),
 ]
 LISTEN_PORTS = {0, 50890}  # pairing's listener rule
 
@@ -823,7 +828,7 @@ def dial_plan(host, port):
         return "blocked", "only this LAN's private addresses, ports 49152-65535 but 62078, are allowed"
     name = normalize_host(host)
     if not name or not internet_allowed(name, port):
-        return "blocked", "no allow.internet rule covers this host and port"
+        return "blocked", "no allow.internet rule covers this host and port (--allow-all lets everything through)"
     return "name", name
 
 
@@ -2786,10 +2791,11 @@ class TcpStream(WispStream):
                     ip = ip_from_addr(info[4])
                     if ip is not None and ip not in addrs:
                         addrs.append(ip)
-                public = [ip for ip in addrs if ip.is_public]
-                if not public:
+                # Public addresses only (no DNS rebinding), unless everything is allowed.
+                if options.outbound != "full":
+                    addrs = [ip for ip in addrs if ip.is_public]
+                if not addrs:
                     return self.refuse(R_BLOCKED, "%s resolves only to non-public addresses" % what)
-                addrs = public
             last = None
             for ip in addrs:
                 remaining = deadline - time.monotonic()
@@ -3879,7 +3885,7 @@ def start_wireguard():
 
 
 def profile_title():
-    what = {"pair": "pairing only", "sign": "pairing and installing", "full": "anything (--out full)"}[options.outbound]
+    what = {"pair": "pairing only", "sign": "pairing and installing", "full": "everything allowed"}[options.outbound]
     whom = "for this device" if options.inbound == "self" else "for this LAN" if options.inbound == "lan" else "for " + serves_text()
     return "Sideinstall Web relay (Python %s): %s, %s" % (RELAY_VERSION, what, whom)
 
@@ -3935,7 +3941,7 @@ def show_link():
                  if IN_ASHELL and storage_dir.startswith(ashell_documents() + os.sep) else "")
         say("The page keeps its IPAs in %s%s, to reinstall apps without picking the file again." % (storage_dir, where))
     if options.outbound == "full":
-        say("--out full: the page may connect anywhere through this relay. That is for debugging; don't leave it running.")
+        say("Everything is allowed (ALLOW_ALL, --allow-all or --out full): the page may connect to any host through this relay, this network's included. Go back to the usual rules when you no longer need it.")
     say("The link holds this relay's password and keeps working from run to run: share it only with your own devices."
         if options.fixed_ice else "The link holds this relay's password, for this run only: share it only with your own devices.")
     say("")

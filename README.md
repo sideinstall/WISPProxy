@@ -634,7 +634,7 @@ Three settings, each with a default (*):
 
 | Setting | Values |
 |---|---|
-| `--out`: what it does for the page | `pair`: a TCP listener and mDNS to pair an iPhone; it connects nowhere (the built-in `pairing` template). *`sign`: pairing, and installing: the `sideinstall` template plus `allow.tailnet` rules added in code (the template stays as it is, for VPS relays) for `10.7.0.1/32`, `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`, ports `49152-62077` and `62079-65535`, dialed directly. `full`: anything, anywhere, for debugging (it says so when it starts). `--config FILE` instead: your own rules (`custom`) |
+| `--out`: what it does for the page | `pair`: a TCP listener and mDNS to pair an iPhone; it connects nowhere (the built-in `pairing` template). *`sign`: pairing, and installing: the `sideinstall` template plus `allow.tailnet` rules added in code (the template stays as it is, for VPS relays) for `10.7.0.1/32`, `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`, ports `49152-62077` and `62079-65535`, dialed directly. `full`, or `--allow-all`: anything, anywhere, this network's hosts included, for when a host the page needs is refused, or for debugging (it says so when it starts). `--config FILE` instead: your own rules (`custom`) |
 | `--in`: whom it serves | `self`: this host itself: loopback, its own addresses (re-read; in iSH, where they can't be listed, the default route's), and `10.7.0.1`, which LocalDevVPN loops a device's own traffic back from. *`lan`: local addresses (private, link-local, carrier-grade NAT and tailnet, loopback), and the networks this host's own interfaces are on, where it can list them (not in iSH or Termux), so a LAN that hands out public addresses (a campus Wi-Fi) works too; `sign` dials the device's ports there as well. Or comma-separated CIDRs (`custom`), mixed with the two words if needed. It applies to the WebRTC entry's checks and to who may connect to pages' listeners |
 | `--ice`: its username, password and certificate | `random`: new on every start, so the last run's link stops working. `fixed`: made once and kept in `--rtc-state` (default: the user config dir's `wispproxy/rtc.json`), so the link keeps working; with no user config dir (no `$HOME`), random with a warning. *`fixed` with `--in self` (no one else can use its link), *`random` otherwise (and `fixed` when `--rtc-state` is given) |
 
@@ -643,6 +643,7 @@ wispproxy                    # helping an iPhone on this computer's Wi-Fi: --out
 wispproxy --out pair         # pairing only, beside the page's own connection
 wispproxy --in self          # in iSH on the iPhone itself, with LocalDevVPN: --out sign --ice fixed
 wispproxy --in self --wg-key <key>   # the same, with the WireGuard app in place of LocalDevVPN
+wispproxy --allow-all        # helping, with no limit on the hosts the page connects to
 ```
 
 What it prints and where the link goes follow the settings:

@@ -166,7 +166,7 @@ https 網頁只能連 `wss://`，而且對方的憑證要被信任；區網裡�
 - `--out`，替網頁做什麼（STATUS 的 `outbound`）：
   - `pair`：只用內建的 `pairing` 範本：TCP listener 在 `0.0.0.0/0` 和 `::/0`，埠 `0` 和 `50890`；IPv4 的 UDP socket（讓系統挑埠），可以送到 `224.0.0.251:5353`，以及本機區網位址的 5353 埠；沒有 `allow.tailnet` 和 `allow.internet`，不替網頁連任何地方。
   - *`sign`：配對加簽署安裝。內建的 `sideinstall` 範本，加上寫在程式裡、不放進範本的 `allow.tailnet` 規則（範本本身不變，因為 VPS 上的 relay 也用它）：`10.7.0.1/32`（LocalDevVPN 繞回 relay 所在的這台）、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`（區網上的 iPhone），埠 `49152-62077` 和 `62079-65535`（不含 lockdownd），直接從本機連。`--check` 會列出這些規則。
-  - `full`：什麼都能連，任何位址和埠、任何主機名稱（不管解析到哪裡）。除錯用，啟動時會警告。
+  - `full`：什麼都能連，任何位址和埠、任何主機名稱（不管解析到哪裡）。除錯用，或網頁要用的主機被擋時用，啟動時會警告。`--allow-all` 是同一件事的簡寫（2026-12-31）；Swift relay 改第一行的 `allowAll`，Python relay 改第二行的 `ALLOW_ALL` 也一樣。
   - 用 `--config 檔案` 代替 `--out`：設定檔自己的規則（`custom`）。`--out` 和 `--config` 不能一起用，`--dev` 有自己的規則。
 - `--in`，服務誰（STATUS 的 `inbound`）：誰的 WebRTC 檢查會被回答，以及誰能連進網頁開的 listener、送到網頁的 UDP socket（在規則自己的 `from` 之外再多一道）：
   - `self`：只有這台自己：loopback、這台的位址（會重讀；在 iSH 這種列不出位址的主機上用預設路由的位址），以及 `10.7.0.1`（LocalDevVPN 把裝置自己的流量從這個位址繞回來）。區網上的主機可以偽造來源是 `10.7.0.1` 的檢查（它還要有連結裡的密碼），但完成不了 ICE 和 DTLS：回覆會進 VPN 通道，回到這台裝置。
@@ -283,12 +283,12 @@ ports = ["443"]
 - 每份範本由一個編譯選項決定要不要內建。`sideinstall` 範本的 cargo feature 是 `template-sideinstall`，`pairing` 範本的是 `template-pairing`，**都預設開啟**；Go 版對應的 build tag 是 `no_sideinstall_template` 和 `no_pairing_template`（加了就不內建）。
 - **iOS 上架版用 `--no-default-features` 編，不含任何範本**，App 裡就沒有本專案專用的東西（第 1 節）。設定檔引用了沒內建的範本時，relay 會直接報錯（「template `sideinstall` isn't built into this relay」），不會默默變成什麼都不放行。在 iOS 上要用，就把規則直接寫進設定檔。
 - 範本的規則只能疊加。要縮小範圍（例如只放行自己 iPhone 的位址），就不要引用範本，把範本的規則複製到自己的設定檔再改。
-- `sideinstall` 範本（`templates/sideinstall.toml`）放行五類：tailnet 裡的 iPhone、Apple 的登入和開發者主機、Apple 函式庫的下載、SideStore 官方的 anisette，以及在區網配對要用的 socket 擴充規則。
+- `sideinstall` 範本（`templates/sideinstall.toml`）放行五類：tailnet 裡的 iPhone、Apple 的登入和開發者主機、Apple 函式庫的下載、Mac 和 Windows 版的 anisette 伺服器，以及在區網配對要用的 socket 擴充規則。
   - tailnet：`100.64.0.0/10` 和 `fd7a:115c:a1e0::/48` 的 49152–65535 埠，但不含 62078（lockdownd，本專案用不到）。
   - 網際網路，只開 443 埠：
     - `gsa.apple.com`、`developerservices2.apple.com`：登入、雙重認證、ADI provisioning、開發者 API。2026-11-29 對照過 isideload 0.5.2 的原始碼和 GrandSlam 的 URL bag，這些步驟用到的網址都在這兩台。SideImpactor 另外放行的 `*.itunes.apple.com` 本專案用不到，所以不放。
     - `apps.mzstatic.com`：在網頁裡算 anisette 時，下載 Apple 的函式庫。
-    - SideStore 官方、跑 Mac 或 Windows 版的 anisette v3 伺服器：`new.ani.sidestore.io`（Mac 版，也是網頁的預設值）和 `win.ani.sidestore.io`（Windows 版，2026-11-30 回 502）。[servers.sidestore.io](https://servers.sidestore.io/servers.json) 裡其他 SideStore 的伺服器（`ani.sidestore.io`、`.app`、`.zip`、`ani.846969.xyz`）跑 Android 版，Apple 現在不給它們的 anisette 開發者權限，所以不放（[code-architecture.md](code-architecture.md) 第 8 節）。改用別台的話，在自己的設定檔加一條。
+    - 跑 Mac 或 Windows 版的 anisette v3 伺服器：SideStore 官方的 `new.ani.sidestore.io`（Mac 版，也是網頁的預設值）和 `win.ani.sidestore.io`（Windows 版，2026-11-30 回 502），以及 `mac-ani.jkcoxson.com`（Mac 版，不是 SideStore 的，2026-12-31 加入，給 SideStore 的伺服器忙線時用）。[servers.sidestore.io](https://servers.sidestore.io/servers.json) 裡其他 SideStore 的伺服器（`ani.sidestore.io`、`.app`、`.zip`、`ani.846969.xyz`）跑 Android 版，Apple 現在不給它們的 anisette 開發者權限，所以不放（[code-architecture.md](code-architecture.md) 第 8 節）。改用別台的話，在自己的設定檔加一條。
   - 區網配對（socket 擴充）：TCP listener 在 `0.0.0.0/0` 和 `::/0`，埠 `0` 和 `50890`；UDP socket 在 `0.0.0.0/0`，埠 `0`；UDP 只能送到 `224.0.0.251/32` 和本機區網位址（`cidr = "local"`，單播給 iPhone 自己）的 5353 埠。都不寫 `from`，只收本機區網的位址。
   - M6（來源和更新）要從 GitHub Releases 下載 IPA 時，再決定要不要加進範本。
 - `pairing` 範本（`templates/pairing.toml`，2026-12-02）只有上面區網配對那幾條規則，沒有 `allow.tailnet` 和 `allow.internet`。`--out pair` 只用它。

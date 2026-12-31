@@ -1,3 +1,5 @@
+let allowAll = false // true: let the page connect to any host, port and address (the same as --allow-all)
+
 // Sideinstall Web: a Wisp relay for an iPad, in one Swift file.
 //
 // Run it in Swift Playgrounds on an iPad: paste this whole file into a new
@@ -7,7 +9,8 @@
 // On a Mac, run WISPProxy instead (`wispproxy`, with the same settings).
 // `swift wisp-relay.swift` works there too, for development and testing.
 //
-// Settings, just below (on a Mac, --out, --in, --ice and --wg-key):
+// Settings: allowAll above, and the rest just below (on a Mac, --allow-all,
+// --out, --in, --ice and --wg-key):
 //
 // - What it does for the page (chosenOutbound). `.pair`: the page listens
 //   for the iPhone here (TCP port 50890, or one the system picks) and
@@ -18,14 +21,16 @@
 //   with no Tailscale: TCP to private addresses on ports 49152-65535 except
 //   62078 (the device's pairing and tunnel listeners; 10.7.0.1, which
 //   LocalDevVPN loops back to this iPad, among them) and to the Apple and
-//   anisette hosts of WISPProxy's sideinstall template. `.full`: anything,
-//   for debugging.
+//   anisette hosts of WISPProxy's sideinstall template. `.full`: anything;
+//   allowAll, on this file's first line, is the short way to it, for when
+//   a host the page needs is refused (an anisette server of your own, say).
 // - Whom it serves (chosenInbound). `.lan` (the default): an iPhone next to
 //   this iPad scans the QR code it shows, and the page connects straight
-//   over the LAN (WebRTC), with no certificate. `.thisDevice`: only Safari
-//   on this iPad, which opens the link (it lists 10.7.0.1 first) and
+//   over the LAN (WebRTC), with no certificate. `.thisDevice`: only the
+//   page on this iPad, which opens the link (it lists 10.7.0.1 first) and
 //   installs onto this iPad through the WireGuard loop below (or
-//   LocalDevVPN), with the playground and Safari side by side.
+//   LocalDevVPN): in the relay's own browser (Open here), or in Safari
+//   with the playground and Safari side by side.
 // - The link's password (chosenICE): new on every run, or kept so the link
 //   keeps working; kept by default for `.thisDevice` only.
 // - The WireGuard loop (chosenWireGuard), in place of LocalDevVPN: on by
@@ -61,6 +66,7 @@ import SwiftUI
 #if canImport(UIKit)
 import AVFoundation
 import UIKit
+import WebKit
 #endif
 #endif
 
@@ -71,8 +77,8 @@ import UIKit
 /// ports (49152-65535 but 62078) on private, carrier-grade NAT, ULA and
 /// link-local addresses (10.7.0.1, LocalDevVPN's loop to this device,
 /// among them), and Apple's sign-in, developer and anisette hosts. `.full`:
-/// anything, anywhere, for debugging. For rules of your own, edit
-/// dialPlan() below.
+/// anything, anywhere; allowAll, on the first line, picks it whatever this
+/// says. For rules of your own, edit dialPlan() below.
 let chosenOutbound = Outbound.sign
 /// Whom it serves: whose WebRTC checks are answered, and who may connect to
 /// the page's listeners. `.thisDevice`: only this device (a page in Safari
@@ -116,7 +122,7 @@ enum Inbound: Equatable {
 }
 enum ICEMode: String { case random, fixed }
 
-let relayVersion = "1.2.0"
+let relayVersion = "1.3.0"
 let queue = DispatchQueue(label: "sideinstall.wisp-relay")
 
 /// The page the link opens: --site URL, else $SIW_SITE, else the site this
@@ -144,7 +150,7 @@ let storageHeadMax = 64 * 1024 // a request's head
 let storageBodyMax = 1 << 20 // a request's body, but a PUT's
 
 struct Options {
-    var outbound = chosenOutbound
+    var outbound = allowAll ? Outbound.full : chosenOutbound
     var inbound = chosenInbound
     var ice = chosenICE
     var port = chosenPort
@@ -190,7 +196,7 @@ struct Options {
 }
 
 let usage = """
-Usage: swift wisp-relay.swift [--out pair|sign|full] [--in self|lan|CIDRs] [--ice random|fixed] [options]
+Usage: swift wisp-relay.swift [--out pair|sign|full | --allow-all] [--in self|lan|CIDRs] [--ice random|fixed] [options]
 
 A Wisp relay for Sideinstall Web that a page reaches over WebRTC on this
 LAN. It is made for an iPad (Swift Playgrounds); on a Mac, run WISPProxy
@@ -198,7 +204,9 @@ LAN. It is made for an iPad (Swift Playgrounds); on a Mac, run WISPProxy
 development and testing.
 
   --out WHAT        what it does for the page: pair (connecting nowhere), sign (pairing and
-                    installing; default) or full (anything anywhere, for debugging)
+                    installing; default) or full (anything anywhere)
+  --allow-all       the same as --out full: when a host the page needs is refused, such as an
+                    anisette server of your own (or set allowAll = true on this file's first line)
   --in WHO          whom it serves: self (this device: the link lists 10.7.0.1, LocalDevVPN's,
                     first), lan (any local address; default) or comma-separated CIDRs
   --ice MODE        the link's password: random (new on every run) or fixed (kept);
@@ -245,6 +253,7 @@ func parseOptions() -> Options {
         case "--out":
             guard let out = Outbound(rawValue: value(arg)) else { bad("--out takes pair, sign or full") }
             o.outbound = out
+        case "--allow-all": o.outbound = .full
         case "--in":
             let v = value(arg)
             switch v {
@@ -688,7 +697,7 @@ func interfaceIndex(_ text: String) -> UInt32? {
 let internetRules: [(hosts: [String], ports: [String])] = [
     (hosts: ["gsa.apple.com", "developerservices2.apple.com"], ports: ["443"]),
     (hosts: ["apps.mzstatic.com"], ports: ["443"]),
-    (hosts: ["new.ani.sidestore.io", "win.ani.sidestore.io"], ports: ["443"]),
+    (hosts: ["new.ani.sidestore.io", "win.ani.sidestore.io", "mac-ani.jkcoxson.com"], ports: ["443"]),
 ]
 // END allow.internet
 
@@ -821,7 +830,7 @@ func dialPlan(_ host: String, _ port: UInt16) -> DialPlan {
         return lanAllowed(ip, port) ? .ip(ip) : .blocked("only this LAN's private addresses, ports 49152-65535 but 62078, are allowed")
     }
     guard let name = normalizeHost(host), internetAllowed(name, port) else {
-        return .blocked("no allow.internet rule covers this host and port")
+        return .blocked("no allow.internet rule covers this host and port (allowAll = true on the first line, or --allow-all, lets everything through)")
     }
     return .name(name)
 }
@@ -2695,11 +2704,12 @@ final class TcpStream: WispStream, @unchecked Sendable {
                     vlog("\(self.session.name): stream \(self.id) \(self.target): resolve: \(error)")
                     return self.end(Reason.unreachable, notify: true)
                 }
-                let publicIPs = found.ips.filter { $0.isPublic }
-                guard !publicIPs.isEmpty else {
+                // Public addresses only (no DNS rebinding), unless everything is allowed.
+                let ips = options.outbound == .full ? found.ips : found.ips.filter { $0.isPublic }
+                guard !ips.isEmpty else {
                     return self.refuse(Reason.blocked, "\(name) resolves only to non-public addresses")
                 }
-                self.dial(publicIPs, port: port, deadline: deadline)
+                self.dial(ips, port: port, deadline: deadline)
             }
         }
     }
@@ -4408,6 +4418,8 @@ final class Screen: ObservableObject {
     @Published var wg = ""
     @Published var wgKey = ""
     @Published var wgConfig = ""
+    /// Whether the page shows in place of the relay (Open here).
+    @Published var browsing = false
 }
 
 let screen = Screen()
@@ -4477,11 +4489,17 @@ struct ScreenView: View {
     /// Opens the link in Safari. (A playground book runs as an app
     /// extension, where UIApplication.shared isn't available.)
     @Environment(\.openURL) var openURL
+    #if canImport(UIKit)
+    @StateObject var browser = Browser()
+    #endif
     var body: some View {
         GeometryReader { geo in
             let above: CGFloat = model.warning.isEmpty ? 0 : 80
             ScrollView { content(qrSide(geo.size, above: above)) }
         }
+        #if canImport(UIKit)
+        .overlay { if model.browsing || browser.used { BrowserPanel(model: model, browser: browser) } }
+        #endif
     }
 
     /// The QR code first, so it shows without scrolling; then the rest.
@@ -4504,8 +4522,13 @@ struct ScreenView: View {
             #if canImport(UIKit)
             if !model.link.isEmpty {
                 HStack {
+                    Button("Open here") {
+                        browser.openOutside = { openURL($0) }
+                        browser.open(model.link)
+                        model.browsing = true
+                    }
                     Button("Copy link") { UIPasteboard.general.string = model.link }
-                    Button("Open") { if let url = URL(string: model.link) { openURL(url) } }
+                    Button("Open in Safari") { if let url = URL(string: model.link) { openURL(url) } }
                 }
             }
             #endif
@@ -4570,6 +4593,193 @@ struct ScreenView: View {
 }
 
 #if canImport(UIKit)
+/// The page in the relay's own live view, so this iPad needs no Safari next
+/// to Swift Playgrounds. A web view leaves to its app what Safari does
+/// itself: saving downloads, the page's confirm() and alert() boxes, and
+/// links to other sites. It keeps its data (devices, Apple IDs) apart from
+/// Safari's.
+@MainActor final class Browser: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, UIDocumentPickerDelegate {
+    @Published var used = false
+    @Published var problem = ""
+    var openOutside: (URL) -> Void = { _ in }
+    private var opened = ""
+    /// Downloads on their way to a place the user picks: each in a folder of its own.
+    private var arriving: [ObjectIdentifier: URL] = [:]
+    private var saving: [ObjectIdentifier: URL] = [:]
+
+    lazy var view: WKWebView = {
+        let config = WKWebViewConfiguration()
+        config.allowsInlineMediaPlayback = true
+        config.allowsPictureInPictureMediaPlayback = true
+        config.mediaTypesRequiringUserActionForPlayback = []
+        // As Safari says it: the page reads the iPadOS version from this.
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        config.applicationNameForUserAgent = "Version/\(v.majorVersion).\(v.minorVersion) Safari/605.1.15"
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.navigationDelegate = self
+        view.uiDelegate = self
+        return view
+    }()
+
+    /// Shows the page; loads the link only when it isn't the one loaded, so
+    /// going back to the relay and here again keeps what the page is doing.
+    func open(_ link: String) {
+        used = true
+        guard link != opened, let url = URL(string: link) else { return }
+        opened = link
+        problem = ""
+        view.load(URLRequest(url: url))
+    }
+
+    func reload() {
+        problem = ""
+        if view.url == nil, let url = URL(string: opened) { view.load(URLRequest(url: url)) } else { view.reload() }
+    }
+
+    // Navigation
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        if action.shouldPerformDownload { return .download }
+        if action.navigationType == .linkActivated, let url = action.request.url, url.host != webView.url?.host {
+            openOutside(url)
+            return .cancel
+        }
+        return .allow
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
+        response.canShowMIMEType ? .allow : .download
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let e = error as NSError
+        if e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled { return }
+        if e.domain == "WebKitErrorDomain" && e.code == 102 { return } // became a download, or opened outside
+        problem = "The page didn't load: \(error.localizedDescription)"
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        problem = "iPadOS stopped the page (often: out of memory). Tap Reload."
+    }
+
+    /// A link that asks for a new window: Safari's.
+    func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if let url = action.request.url { openOutside(url) }
+        return nil
+    }
+
+    // The page's alert(), confirm() and prompt()
+
+    /// Whatever is in front, to show a box or a picker over.
+    private var front: UIViewController? {
+        var top = view.window?.rootViewController
+        while let next = top?.presentedViewController, !next.isBeingDismissed { top = next }
+        return top
+    }
+
+    private func ask(_ text: String, cancel: Bool, field: String? = nil) async -> String? {
+        guard let front else { return nil }
+        return await withCheckedContinuation { done in
+            let box = UIAlertController(title: nil, message: text, preferredStyle: .alert)
+            if let field { box.addTextField { $0.text = field } }
+            if cancel { box.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in done.resume(returning: nil) }) }
+            box.addAction(UIAlertAction(title: "OK", style: .default) { [weak box] _ in done.resume(returning: box?.textFields?.first?.text ?? "") })
+            front.present(box, animated: true)
+        }
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async {
+        _ = await ask(message, cancel: false)
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async -> Bool {
+        await ask(message, cancel: true) != nil
+    }
+
+    func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?, initiatedByFrame frame: WKFrameInfo) async -> String? {
+        await ask(prompt, cancel: true, field: defaultText ?? "")
+    }
+
+    // Downloads: to a temporary file, then wherever the user picks. The
+    // temporary file goes either way: a pairing file or a backup is a secret.
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { download.delegate = self }
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { download.delegate = self }
+
+    func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String) async -> URL? {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sideinstall-\(UUID().uuidString)")
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        } catch {
+            problem = "Couldn't save the file: \(error.localizedDescription)"
+            return nil
+        }
+        let name = (suggestedFilename as NSString).lastPathComponent
+        let file = dir.appendingPathComponent(name.isEmpty || name == "/" || name == ".." ? "download" : name)
+        arriving[ObjectIdentifier(download)] = file
+        return file
+    }
+
+    func downloadDidFinish(_ download: WKDownload) {
+        guard let file = arriving.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        guard let front else {
+            discard(file)
+            problem = "Couldn't show where to save the file."
+            return
+        }
+        let picker = UIDocumentPickerViewController(forExporting: [file], asCopy: true)
+        picker.delegate = self
+        saving[ObjectIdentifier(picker)] = file
+        front.present(picker, animated: true)
+    }
+
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
+        if let file = arriving.removeValue(forKey: ObjectIdentifier(download)) { discard(file) }
+        problem = "Couldn't save the file: \(error.localizedDescription)"
+    }
+
+    func documentPicker(_ picker: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) { finish(picker) }
+    func documentPickerWasCancelled(_ picker: UIDocumentPickerViewController) { finish(picker) }
+
+    private func finish(_ picker: UIDocumentPickerViewController) {
+        if let file = saving.removeValue(forKey: ObjectIdentifier(picker)) { discard(file) }
+    }
+
+    private func discard(_ file: URL) { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+}
+
+struct WebPage: UIViewRepresentable {
+    let browser: Browser
+    func makeUIView(context: Context) -> WKWebView { browser.view }
+    func updateUIView(_ view: WKWebView, context: Context) {}
+}
+
+/// The page over the relay's own view. Going back to the relay only makes
+/// it invisible: taken out of the window, the page would be paused.
+struct BrowserPanel: View {
+    @ObservedObject var model: Screen
+    @ObservedObject var browser: Browser
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button { model.browsing = false } label: { Label("Relay", systemImage: "chevron.left") }
+                Spacer()
+                Button { browser.reload() } label: { Label("Reload", systemImage: "arrow.clockwise") }
+            }
+            .padding(10)
+            if !browser.problem.isEmpty {
+                Text(browser.problem).font(.callout).foregroundColor(.orange).padding([.horizontal, .bottom], 10)
+            }
+            Divider()
+            WebPage(browser: browser)
+        }
+        .background(Color(UIColor.systemBackground))
+        .opacity(model.browsing ? 1 : 0)
+        .allowsHitTesting(model.browsing)
+        .accessibilityHidden(!model.browsing)
+    }
+}
+
 /// The WireGuard app's config as a file to share (wgloop.conf names the tunnel).
 func wgConfigFile(_ text: String) -> URL {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent("wgloop.conf")
@@ -4683,7 +4893,7 @@ func profileTitle() -> String {
     switch options.outbound {
     case .pair: what = "pairing only"
     case .sign: what = "pairing and installing"
-    case .full: what = "anything (for debugging)"
+    case .full: what = "everything allowed"
     }
     let whom = options.inbound == .thisDevice ? "for this iPad" : options.inbound == .lan ? "for this LAN" : "for \(servesText())"
     return "Sideinstall Web relay (Swift \(relayVersion)): \(what), \(whom)"
@@ -4693,8 +4903,13 @@ func steps() -> [String] {
     var out: [String]
     if options.inbound == .thisDevice {
         let vpn = options.wgOn ? "the WireGuard tunnel" : "LocalDevVPN"
-        out = ["1. Open the link in Safari on this iPad (Copy, or Open): the page takes this relay as its connection. The link keeps working: at 10.7.0.1 while \(vpn) is connected, else at this iPad's Wi-Fi address.",
-               "2. Connect \(vpn)\(options.wgOn ? " (the WireGuard loop below)" : ""), and keep Swift Playgrounds and Safari side by side (Split View): a playground in the background is suspended.",
+        #if canImport(PlaygroundSupport)
+        let open = "Tap Open here, or open the link in Safari on this iPad", front = "keep Swift Playgrounds on screen, next to Settings while you pair and next to Safari if the page is there"
+        #else
+        let open = "Open the link in Safari on this iPad", front = "keep the relay and Safari side by side (Split View)"
+        #endif
+        out = ["1. \(open): the page takes this relay as its connection. The link keeps working: at 10.7.0.1 while \(vpn) is connected, else at this iPad's Wi-Fi address.",
+               "2. Connect \(vpn)\(options.wgOn ? " (the WireGuard loop below)" : ""), and \(front): in the background it is suspended.",
                "3. Pair in the page (Devices › Add › Wireless Pair › Direct), then install. The page reaches this iPad at 10.7.0.1."]
         #if !canImport(PlaygroundSupport)
         out.append("Keep this running while the page uses it (Ctrl+C stops it).")
@@ -4742,7 +4957,7 @@ func showLink() {
     say(link)
     for s in steps() { say(s) }
     if let storageDir { say("The page keeps its IPAs in \(storageDir), to reinstall apps without picking the file again.") }
-    if options.outbound == .full { say("--out full: the page may connect anywhere through this relay. That is for debugging; don't leave it running.") }
+    if options.outbound == .full { say("Everything is allowed (allowAll, or --out full): the page may connect to any host through this relay, this network's included. Go back to the usual rules when you no longer need it.") }
     say(options.fixedICE
         ? "The link holds this relay's password and keeps working from run to run: share it only with your own devices."
         : "The link holds this relay's password, for this run only: share it only with your own devices.")

@@ -658,12 +658,13 @@ mod tests {
             "apps.mzstatic.com",
             "new.ani.sidestore.io",
             "win.ani.sidestore.io",
+            "mac-ani.jkcoxson.com",
         ];
         for host in hosts {
             assert!(config.internet_allowed(host, 443), "{host}");
             assert!(!config.internet_allowed(host, 80), "{host}");
         }
-        // SideStore's Android-library servers, third-party anisette servers and
+        // SideStore's Android-library servers, other anisette servers and
         // other Apple hosts need their own rule.
         for host in ["ani.sidestore.io", "ani.sidestore.app", "ani.sidestore.zip", "ani.846969.xyz"] {
             assert!(!config.internet_allowed(host, 443), "{host}");

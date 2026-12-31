@@ -39,13 +39,14 @@ func TestSideinstallTemplate(t *testing.T) {
 		"apps.mzstatic.com",
 		"new.ani.sidestore.io",
 		"win.ani.sidestore.io",
+		"mac-ani.jkcoxson.com",
 	} {
 		if !c.InternetAllowed(host, 443) || c.InternetAllowed(host, 80) {
 			t.Errorf("%s: want 443 only", host)
 		}
 	}
-	// SideStore's Android-library servers, third-party anisette servers and
-	// other Apple hosts need their own rule.
+	// SideStore's Android-library servers, other anisette servers and other
+	// Apple hosts need their own rule.
 	for _, host := range []string{
 		"ani.sidestore.io", "ani.sidestore.app", "ani.sidestore.zip", "ani.846969.xyz",
 		"ani.iloader.app", "servers.sidestore.io", "www.apple.com", "example.com",

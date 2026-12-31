@@ -23,17 +23,23 @@ The Swift file runs on a Mac too, but only for development and testing.
    `siw-answer:` and a QR code), tap **Scan answer** and point the iPad's
    camera at that QR code, or paste the line into the field and tap
    **Use** (see "The page's answer" below). For this iPad itself
-   (`.thisDevice`): tap **Open** (or **Copy link**) and use it in Safari,
-   as below.
+   (`.thisDevice`): tap **Open here** to use the page right in the live
+   view, or **Open in Safari** (or **Copy link**), as below.
 4. Keep Swift Playgrounds open and in the foreground while the page uses
    the relay. In the background iPadOS suspends it and the page loses the
    connection.
+
+If the log says a host was blocked that the page needs (an anisette server
+of your own, say), change the file's first line to `let allowAll = true` and
+run it again: the page may then connect to any host, this network's
+included. Change it back when you no longer need it.
 
 The settings at the top of the file:
 
 | Setting | Default | What it does |
 |---|---|---|
-| `chosenOutbound` | `.sign` | what it does for the page: `.pair` (pairing only; it connects nowhere), `.sign` (pairing and installing), `.full` (anything, anywhere: for debugging). Rules of your own: edit `dialPlan()` |
+| `allowAll` (first line) | `false` | `true`: any host, port and address, as `.full`, whatever `chosenOutbound` says (`--allow-all` on a Mac) |
+| `chosenOutbound` | `.sign` | what it does for the page: `.pair` (pairing only; it connects nowhere), `.sign` (pairing and installing), `.full` (anything, anywhere). Rules of your own: edit `dialPlan()` |
 | `chosenInbound` | `.lan` | whom it serves (its WebRTC checks, and connections to the page's listeners): `.thisDevice` (this iPad: loopback, its own addresses, and 10.7.0.1), `.lan` (any local address, and the networks this device's own interfaces are on, so a LAN with public addresses works too), or `.cidrs(["192.168.1.0/24"])` |
 | `chosenICE` | `nil` | the link's password: `.random` (new on every run) or `.fixed` (kept in this app's UserDefaults, so the link keeps working); `nil` is `.fixed` for `.thisDevice`, `.random` otherwise |
 | `chosenPort` | `50891` | the UDP port the page connects to |
@@ -77,8 +83,9 @@ your own devices.
 `.sign` serves both; the page tells them apart by STATUS `session` (the
 relay's address and the page's) and picks the device's address:
 
-- **Onto this iPad** (`.thisDevice`; the page runs in Safari on the same
-  iPad). A device's
+- **Onto this iPad** (`.thisDevice`; the page runs on the same iPad, in
+  [the relay's own browser](#the-page-in-the-live-view-open-here) or in
+  Safari). A device's
   services take connections from outside only, so the relay reaches the
   iPad through a VPN tunnel that loops `10.7.0.1` back to the device: the
   relay's own [WireGuard loop](#the-wireguard-loop) with the WireGuard app
@@ -88,8 +95,9 @@ relay's address and the page's) and picks the device's address:
   `10.7.0.1` first and keeps its password (`.fixed`), so Safari's saved
   connection keeps working on every network while the tunnel is
   connected: no QR code, no copying the next time. Turn the tunnel on on
-  the iPad, and keep Swift Playgrounds and Safari side by side (Split
-  View): a playground in the background is suspended. Pair through the
+  the iPad, and keep Swift Playgrounds on screen, next to Settings while
+  you pair (and next to Safari, if the page is there): a playground in the
+  background is suspended. Pair through the
   relay first ("Direct" in the page: it announces by unicast to the iPad
   itself), and the page then reaches the iPad at 10.7.0.1. Other devices
   can't use the relay.
@@ -97,6 +105,23 @@ relay's address and the page's) and picks the device's address:
   on the iPhone): the
   page reaches the iPhone at the Wi-Fi address the relay sees it come from;
   no VPN on either. The iPad stays on Swift Playgrounds meanwhile.
+
+### The page in the live view (Open here)
+
+**Open here** shows the page in a web view over the relay's own view, so
+Safari isn't needed: Swift Playgrounds and Settings are all that has to be
+on screen. **Relay** goes back to the relay (the page keeps running behind
+it), and **Reload** loads the page again.
+
+- Its data (devices, Apple IDs, settings) is apart from Safari's: pair
+  there again, or export in Safari and import the file here (Settings ›
+  Export and import).
+- Downloads (a pairing file, an export) ask where to save them. The
+  temporary copy is deleted afterwards.
+- Links to other sites open in Safari.
+- Adding a passkey failed there (in the simulator): lock the data, and an
+  export, with a passphrase instead.
+- It is part of the playground, so it stops with it in the background.
 
 ### The WireGuard loop
 
@@ -158,6 +183,11 @@ Swift Playgrounds on an iPad, nor used from a real Safari on a real iPhone.
   keeping the playground running while Safari is in front, are untested.
   The loop itself works with wireguard-go (the WireGuard apps' engine) on
   a Mac: a connection to 10.7.0.1 comes back to its sender, 50 MB intact.
+- **Open here**: tried in an iPad simulator, inside a small app around this
+  file: the page connects to the relay, reaches Apple through it, and
+  saving and choosing files work. Untested: inside Swift Playgrounds,
+  pairing and installing from it, whether its data outlives a new run,
+  and the camera and Picture in Picture in the page.
 - **Foreground**: the relay stops when Swift Playgrounds leaves the
   foreground or the iPad locks.
 - **Camera** (Scan answer): asked for only when you tap the button. A
@@ -202,11 +232,12 @@ It logs the candidates, resolved or not, and never the password.
 swift wisp-relay.swift                  # pairing and installing, for the LAN
 swift wisp-relay.swift --out pair       # pairing only
 swift wisp-relay.swift --in self        # for this device alone, its link kept
+swift wisp-relay.swift --allow-all      # any host, not only those of the rules
 swift wisp-relay.swift --help
 swiftc -O -o wisp-relay wisp-relay.swift && ./wisp-relay   # faster
 ```
 
-Options: `--out pair|sign|full`, `--in self|lan|CIDRs`, `--ice
+Options: `--out pair|sign|full`, `--allow-all` (`--out full`), `--in self|lan|CIDRs`, `--ice
 random|fixed`, `--port N`, `--site URL` (or `$SIW_SITE`;
 the default is the site this copy was published on: the
 `// published-site` line, which the site's publish script rewrites),

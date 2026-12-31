@@ -82,6 +82,7 @@ type flags struct {
 	linkPage  rtc.Page // --link, resolved by checkFlags
 
 	out string // --out: pair, sign or full
+	all bool   // --allow-all: --out full
 	in  string // --in: self, lan or CIDRs
 	ice string // --ice: random or fixed
 
@@ -142,6 +143,7 @@ func newFlagSet(f *flags, handling flag.ErrorHandling) *flag.FlagSet {
 	fs.StringVar(&f.site, "site", "", "the `url` of the page --rtc's link opens (default: $SIW_SITE; on Windows the site this program was downloaded from; else "+rtc.DefaultSite+")")
 	fs.StringVar(&f.link, "link", "", "the `page` --rtc's link opens: settings (the page takes the proxy as its connection) or pair (the pairing page, beside the page's own connection); default pair with --out pair, settings otherwise")
 	fs.StringVar(&f.out, "out", "", "what the proxy does for pages (its `rules`): pair (a TCP listener and mDNS to pair an iPhone; it connects nowhere), sign (pairing, the device's ports on "+onDeviceAddr+", private and tailnet addresses, and Apple's sign-in, developer and anisette hosts: to install), full (anything anywhere: for debugging). Default sign when only the WebRTC entry is served; --config instead for your own rules")
+	fs.BoolVar(&f.all, "allow-all", false, "let pages connect to any host, port and address, this network's included: the same as --out full. For when a host the page needs is refused, such as an anisette server of your own")
 	fs.StringVar(&f.in, "in", "", "whom the proxy serves (`who`): self (this host itself: loopback, its own addresses, and "+onDeviceAddr+", which LocalDevVPN loops a device's own traffic back from), lan (private, link-local, carrier-grade NAT and tailnet addresses, loopback), or comma-separated CIDRs. Applies to the WebRTC entry and to pages' listeners. Default lan")
 	fs.StringVar(&f.ice, "ice", "", "the WebRTC entry's username, password and certificate (`mode`): random (new on every start; the link stops working) or fixed (kept in --rtc-state; the link keeps working). Default fixed with --in self, random otherwise")
 	fs.StringVar(&f.wgKey, "wg-key", "", "answer WireGuard on --wg-listen with this private `key` (base64, as --wg-genkey or wg genkey prints it), sending every packet back with its source and destination swapped, as LocalDevVPN does: the WireGuard app (Endpoint 127.0.0.1:51820, AllowedIPs "+onDeviceAddr+"/32) then reaches this device at "+onDeviceAddr+". Empty: off")
@@ -188,6 +190,7 @@ func newFlagSet(f *flags, handling flag.ErrorHandling) *flag.FlagSet {
 		fmt.Fprintf(out, "a proxy for Sideinstall Web, serving only the WebRTC entry (UDP %s unless --rtc), has three settings:\n", pairingRTC[1:])
 		fmt.Fprintf(out, "  --out pair|sign|full what it does for the page: pair an iPhone (connecting nowhere), *pair and install\n")
 		fmt.Fprintf(out, "                       (the device's ports, Apple's hosts), or anything (for debugging); --config: your own\n")
+		fmt.Fprintf(out, "  --allow-all          the same as --out full: when a host the page needs is refused\n")
 		fmt.Fprintf(out, "  --in self|lan|CIDRs  whom it serves: this host itself (a proxy in iSH on the iPhone, reached through\n")
 		fmt.Fprintf(out, "                       LocalDevVPN at %s), *the LAN, or the addresses given\n", onDeviceAddr)
 		fmt.Fprintf(out, "  --ice random|fixed   its link's password: new on every start, or kept so the link keeps working;\n")
@@ -252,6 +255,12 @@ func checkFlags(f *flags) error {
 	}
 	if f.rtcOnly && f.rtcAddr == "" {
 		f.rtcAddr = pairingRTC
+	}
+	if f.all {
+		if f.configPath != "" || f.dev || (f.out != "" && f.out != server.OutboundFull) {
+			return errors.New("--allow-all is --out full: leave out --config, --dev and any other --out")
+		}
+		f.out = server.OutboundFull
 	}
 	switch {
 	case f.out != "" && f.configPath != "":

@@ -14,7 +14,7 @@
 # Rules only add up. To narrow them (for example to one iPhone's address),
 # don't reference the template: copy these rules into your own file instead.
 
-description = "Sideinstall Web: iPhone pairing and tunnel ports on the tailnet, Apple sign-in and developer hosts, Apple's ADI library download, SideStore's official anisette servers, and pairing on this host's LAN (a TCP listener and mDNS announcements)"
+description = "Sideinstall Web: iPhone pairing and tunnel ports on the tailnet, Apple sign-in and developer hosts, Apple's ADI library download, Mac and Windows anisette servers, and pairing on this host's LAN (a TCP listener and mDNS announcements)"
 
 # The iPhone's remote pairing listener and the tunnel listener it opens.
 # iOS hands these out upward from 49152. 62078 is lockdownd, which this
@@ -44,10 +44,11 @@ ports = ["443"]
 # (https://servers.sidestore.io/servers.json, checked 2026-11-30):
 # new.ani.sidestore.io (Mac) and win.ani.sidestore.io (Windows, answering 502
 # that day). The others SideStore lists run Apple's Android library, which no
-# longer gets the Xcode token, so they are left out. If you use a different
-# server, add a rule for it in your own config file.
+# longer gets the Xcode token, so they are left out. mac-ani.jkcoxson.com (Mac,
+# checked 2026-12-31) is another operator's, for when SideStore's are busy. If
+# you use a different server, add a rule for it in your own config file.
 [[allow.internet]]
-hosts = ["new.ani.sidestore.io", "win.ani.sidestore.io"]
+hosts = ["new.ani.sidestore.io", "win.ani.sidestore.io", "mac-ani.jkcoxson.com"]
 ports = ["443"]
 
 # Pairing on this host's LAN, with the socket extension. iOS's Settings ›
