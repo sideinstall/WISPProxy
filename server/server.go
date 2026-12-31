@@ -26,7 +26,7 @@ import (
 )
 
 // Version is reported by STATUS and /api/status.
-const Version = "0.3.0"
+const Version = "0.4.0"
 
 const (
 	// DefaultBufferPackets is the per-stream buffer advertised in the initial

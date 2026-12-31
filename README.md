@@ -764,7 +764,7 @@ the extension listed in the client's INFO, they are ignored.
   secret.
 
   ```json
-  {"name":"wispproxy","version":"0.3.0","outbound":"custom","inbound":"lan","mode":"tailnet","dev":false,"lan":true,
+  {"name":"wispproxy","version":"0.4.0","outbound":"custom","inbound":"lan","mode":"tailnet","dev":false,"lan":true,
    "rtc":{"port":8791},
    "exit":{"kind":"local"},
    "listeners":["webrtc udp :8791 (each address of this host)","tailnet wisp:443 (Tailscale certificate)"],

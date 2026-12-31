@@ -166,7 +166,7 @@ https 網頁只能連 `wss://`，而且對方的憑證要被信任；區網裡�
 - `--out`，替網頁做什麼（STATUS 的 `outbound`）：
   - `pair`：只用內建的 `pairing` 範本：TCP listener 在 `0.0.0.0/0` 和 `::/0`，埠 `0` 和 `50890`；IPv4 的 UDP socket（讓系統挑埠），可以送到 `224.0.0.251:5353`，以及本機區網位址的 5353 埠；沒有 `allow.tailnet` 和 `allow.internet`，不替網頁連任何地方。
   - *`sign`：配對加簽署安裝。內建的 `sideinstall` 範本，加上寫在程式裡、不放進範本的 `allow.tailnet` 規則（範本本身不變，因為 VPS 上的 relay 也用它）：`10.7.0.1/32`（LocalDevVPN 繞回 relay 所在的這台）、`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`（區網上的 iPhone），埠 `49152-62077` 和 `62079-65535`（不含 lockdownd），直接從本機連。`--check` 會列出這些規則。
-  - `full`：什麼都能連，任何位址和埠、任何主機名稱（不管解析到哪裡）。除錯用，或網頁要用的主機被擋時用，啟動時會警告。`--allow-all` 是同一件事的簡寫（2026-12-31）；Swift relay 改第一行的 `allowAll`，Python relay 改第二行的 `ALLOW_ALL` 也一樣。
+  - `full`：什麼都能連，任何位址和埠、任何主機名稱（不管解析到哪裡）。除錯用，或網頁要用的主機被擋時用，啟動時會警告。`--allow-all` 是同一件事的簡寫（2026-12-31）；Swift relay 改第一行的 `allowAll`，Python relay 改第二行的 `ALLOW_ALL` 也一樣。`--allow-all` 和 `mac-ani.jkcoxson.com` 從 v0.4.0 起有。
   - 用 `--config 檔案` 代替 `--out`：設定檔自己的規則（`custom`）。`--out` 和 `--config` 不能一起用，`--dev` 有自己的規則。
 - `--in`，服務誰（STATUS 的 `inbound`）：誰的 WebRTC 檢查會被回答，以及誰能連進網頁開的 listener、送到網頁的 UDP socket（在規則自己的 `from` 之外再多一道）：
   - `self`：只有這台自己：loopback、這台的位址（會重讀；在 iSH 這種列不出位址的主機上用預設路由的位址），以及 `10.7.0.1`（LocalDevVPN 把裝置自己的流量從這個位址繞回來）。區網上的主機可以偽造來源是 `10.7.0.1` 的檢查（它還要有連結裡的密碼），但完成不了 ICE 和 DTLS：回覆會進 VPN 通道，回到這台裝置。

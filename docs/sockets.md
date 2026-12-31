@@ -163,7 +163,7 @@ Answers come in the order of the requests.
 - **STATUS**: what the proxy is and how it is set up, never a secret:
 
   ```json
-  {"name":"wispproxy","version":"0.3.0","outbound":"custom","inbound":"lan","mode":"tailnet",
+  {"name":"wispproxy","version":"0.4.0","outbound":"custom","inbound":"lan","mode":"tailnet",
    "lan":true,"exit":{"kind":"tailscale","node":"exit1","online":true},
    "tailnet":{"name":"wisp.example.ts.net","ips":["100.64.0.1"]},
    "rtc":{"port":8791},"connections":1,"streams":3,

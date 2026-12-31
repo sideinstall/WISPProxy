@@ -268,7 +268,7 @@ func TestStatusPacket(t *testing.T) {
 		st.Connections != 1 || st.Limits.MaxStreams != 256 || st.RTC != nil {
 		t.Errorf("status %s", body)
 	}
-	if !strings.HasPrefix(string(body), `{"name":"wispproxy","version":"0.3.0","outbound":"custom","inbound":"custom",`) {
+	if !strings.HasPrefix(string(body), `{"name":"wispproxy","version":"0.4.0","outbound":"custom","inbound":"custom",`) {
 		t.Errorf("status %s", body)
 	}
 
